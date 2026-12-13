@@ -1,0 +1,453 @@
+import express from 'express';
+import http from 'http';
+import crypto from 'crypto';
+import { Server } from 'socket.io';
+import cors from 'cors';
+import { loginOrRegisterUser, updateUserInDb, saveMessageToDb, getConversationHistory, createStoryInDb, getActiveStories, db, type DbUser } from './db';
+import fs from 'fs';
+import path from 'path';
+import multer from 'multer';
+
+
+
+const app = express();
+app.use(cors({ origin: process.env.CLIENT_URL || '*' }));
+
+// Carpeta persistente para vídeos, audios y archivos pesados (hasta 50 MB)
+const uploadsDir = process.env.DB_PATH
+  ? path.join(path.dirname(process.env.DB_PATH), 'uploads')
+  : path.join(__dirname, '..', 'uploads');
+
+if (!fs.existsSync(uploadsDir)) {
+  fs.mkdirSync(uploadsDir, { recursive: true });
+}
+
+const storage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, uploadsDir),
+  filename: (_req, file, cb) => {
+    const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
+    cb(null, `${Date.now()}-${safeName}`);
+  }
+});
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 50 * 1024 * 1024 } // Máximo 50 MB por archivo
+});
+
+app.use('/uploads', express.static(uploadsDir));
+
+app.post('/upload', upload.single('file'), (req, res) => {
+  if (!req.file) {
+    res.status(400).json({ error: 'No se recibió ningún archivo.' });
+    return;
+  }
+  const protocol = req.headers['x-forwarded-proto'] || req.protocol;
+  const host = req.get('host');
+  const fileUrl = `${protocol}://${host}/uploads/${req.file.filename}`;
+
+  let mediaType: 'image' | 'video' | 'audio' | 'file' = 'file';
+  if (req.file.mimetype.startsWith('image/')) mediaType = 'image';
+  else if (req.file.mimetype.startsWith('video/')) mediaType = 'video';
+  else if (req.file.mimetype.startsWith('audio/')) mediaType = 'audio';
+
+  res.json({
+    url: fileUrl,
+    mediaType,
+    fileName: req.file.originalname,
+    size: req.file.size
+  });
+});
+
+
+// Ruta de verificación de estado para Railway, Render o balanceadores en la nube
+app.get('/health', (_req, res) => {
+  res.status(200).json({ status: 'ok', app: 'Kovio+ Messenger' });
+});
+
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: { origin: process.env.CLIENT_URL || '*' },
+  maxHttpBufferSize: 5e6
+});
+
+const JWT_SECRET = process.env.JWT_SECRET || 'kovio_plus_super_secret_key_2026_change_in_prod';
+
+function signSessionToken(payload: { email: string; username: string }): string {
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const body = Buffer.from(
+    JSON.stringify({ ...payload, exp: Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60 })
+  ).toString('base64url');
+  const signature = crypto.createHmac('sha256', JWT_SECRET).update(`${header}.${body}`).digest('base64url');
+  return `${header}.${body}.${signature}`;
+}
+
+function verifySessionToken(token: string): { email: string; username: string } | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const [header, body, signature] = parts;
+    const expectedSig = crypto.createHmac('sha256', JWT_SECRET).update(`${header}.${body}`).digest('base64url');
+    const sigBuf = Buffer.from(signature);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+
+    const decoded = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as {
+      email: string;
+      username: string;
+      exp: number;
+    };
+    if (!decoded.exp || decoded.exp < Math.floor(Date.now() / 1000)) return null;
+    return { email: decoded.email, username: decoded.username };
+  } catch {
+    return null;
+  }
+}
+
+export interface UserSession {
+  id: string;
+  username: string;
+  email: string;
+  status: 'online' | 'busy' | 'away' | 'offline';
+  subnick: string;
+  nowPlaying: string;
+  avatar: string;
+  publicKey?: string;
+  sessionToken?: string;
+}
+
+const onlineUsers = new Map<string, UserSession>();
+const messageTimestamps = new Map<string, number[]>();
+const lastNudgeAt = new Map<string, number>();
+const pendingSmsCodes = new Map<string, { code: string; expiresAt: number }>();
+
+function isRateLimited(socketId: string): boolean {
+  const now = Date.now();
+  const recent = (messageTimestamps.get(socketId) || []).filter((t) => now - t < 3000);
+  if (recent.length >= 5) return true;
+  recent.push(now);
+  messageTimestamps.set(socketId, recent);
+  return false;
+}
+
+function normalizePhone(raw: string): string {
+  const cleaned = raw.replace(/[\s-]/g, '');
+  if (/^[67]\d{8}$/.test(cleaned)) return `+34${cleaned}`;
+  return cleaned.startsWith('+') ? cleaned : `+${cleaned}`;
+}
+
+async function sendSmsViaTwilioOrMock(phone: string, code: string): Promise<boolean> {
+  const sid = process.env.TWILIO_ACCOUNT_SID;
+  const token = process.env.TWILIO_AUTH_TOKEN;
+  const from = process.env.TWILIO_PHONE_NUMBER;
+
+  if (sid && token && from) {
+    const body = new URLSearchParams({
+      To: phone,
+      From: from,
+      Body: `Tu código de verificación de Kovio+ es: ${code}. Caduca en 5 minutos.`
+    });
+    const res = await fetch(`https://twilio.com{sid}/Messages.json`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Basic ' + Buffer.from(`${sid}:${token}`).toString('base64'),
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body
+    });
+    if (!res.ok) throw new Error('No se pudo enviar el SMS. Revisa el formato del teléfono (+34...).');
+    return false;
+  }
+
+  console.log(`📱 [SMS PRUEBA Kovio+] Código para ${phone}: ${code}`);
+  return true;
+}
+
+io.on('connection', (socket) => {
+  socket.on('auth:send_sms_code', async (data: { phone: string }) => {
+    try {
+      const normalized = normalizePhone((data.phone || '').trim());
+      if (!/^\+\d{8,15}$/.test(normalized)) {
+        socket.emit('user:login_error', 'Número de teléfono no válido. Incluye el prefijo (ej. +34612345678).');
+        return;
+      }
+
+      const code = String(Math.floor(100000 + Math.random() * 900000));
+      pendingSmsCodes.set(normalized, { code, expiresAt: Date.now() + 5 * 60 * 1000 });
+
+      const isMock = await sendSmsViaTwilioOrMock(normalized, code);
+      socket.emit('auth:sms_sent', {
+        phone: normalized,
+        demoCode: isMock ? code : undefined
+      });
+    } catch (err) {
+      socket.emit('user:login_error', (err as Error).message);
+    }
+  });
+
+  socket.on('user:login', async (data: { username: string; email: string; password?: string; sessionToken?: string; smsCode?: string; isRegister?: boolean; status: UserSession['status']; avatar?: string; publicKey?: string }) => {
+    try {
+      let dbUser: DbUser | undefined;
+
+      if (data.sessionToken) {
+        const verified = verifySessionToken(data.sessionToken);
+        if (!verified) {
+          socket.emit('auth:token_expired');
+          return;
+        }
+        dbUser = db.prepare('SELECT * FROM users WHERE email = ?').get(verified.email) as unknown as DbUser | undefined;
+        if (!dbUser) {
+          socket.emit('auth:token_expired');
+          return;
+        }
+      } else {
+        const rawInput = (data.email || `${data.username.toLowerCase()}@hotmail.com`).trim().toLowerCase();
+        const isPhone = /^\+?\d[\d\s-]{6,18}$/.test(rawInput);
+        const cleanEmail = isPhone ? normalizePhone(rawInput) : rawInput;
+        const cleanNick = (data.username || 'Usuario').trim().slice(0, 32);
+
+        if (isPhone && data.isRegister) {
+          const record = pendingSmsCodes.get(cleanEmail);
+          if (!record || Date.now() > record.expiresAt) {
+            throw new Error('El código SMS ha caducado o no se ha solicitado. Pulsa "Enviar SMS".');
+          }
+          if ((data.smsCode || '').trim() !== record.code) {
+            throw new Error('El código SMS de 6 dígitos es incorrecto.');
+          }
+          pendingSmsCodes.delete(cleanEmail);
+        }
+
+        dbUser = await loginOrRegisterUser({
+          email: cleanEmail,
+          username: cleanNick,
+          password: data.password,
+          avatar: data.avatar
+        });
+      }
+
+      const freshToken = signSessionToken({ email: dbUser.email, username: dbUser.username });
+
+      const user: UserSession = {
+        id: socket.id,
+        username: dbUser.username,
+        email: dbUser.email,
+        status: data.status,
+        subnick: dbUser.subnick,
+        nowPlaying: dbUser.now_playing,
+        avatar: dbUser.avatar || dbUser.username,
+        publicKey: data.publicKey,
+        sessionToken: freshToken
+      };
+
+      onlineUsers.set(socket.id, user);
+      socket.emit('user:login_success', user);
+      socket.emit('stories:update', getActiveStories());
+      io.emit('users:update', Array.from(onlineUsers.values()));
+
+      if (user.status !== 'offline') {
+        socket.broadcast.emit('user:signin_toast', user);
+      }
+    } catch (err) {
+      socket.emit('user:login_error', (err as Error).message);
+    }
+  });
+  socket.on('user:update', (data: Partial<UserSession>) => {
+    const user = onlineUsers.get(socket.id);
+    if (!user) return;
+
+    if (typeof data.subnick === 'string') user.subnick = data.subnick.slice(0, 120);
+    if (typeof data.nowPlaying === 'string') user.nowPlaying = data.nowPlaying.slice(0, 120);
+    if (typeof data.avatar === 'string') user.avatar = data.avatar;
+    if (data.status) user.status = data.status;
+    if (typeof data.publicKey === 'string') user.publicKey = data.publicKey;
+
+    onlineUsers.set(socket.id, user);
+    updateUserInDb(user.email, { subnick: user.subnick, nowPlaying: user.nowPlaying, avatar: user.avatar });
+    io.emit('users:update', Array.from(onlineUsers.values()));
+  });
+
+  socket.on('chat:history', (data: { contactId: string; contactEmail: string }) => {
+    const me = onlineUsers.get(socket.id);
+    if (!me) return;
+    const rows = getConversationHistory(me.email, data.contactEmail);
+    const formatted = rows.map((r) => ({
+      fromId: r.sender_email === me.email ? 'me' : data.contactId,
+      senderName: r.sender_name,
+      text: r.text,
+      mediaUrl: r.media_url || undefined,
+      mediaType: (r.media_type as 'image' | 'drawing' | 'audio') || undefined,
+      color: r.color,
+      timestamp: r.timestamp
+    }));
+    socket.emit('chat:history', { contactId: data.contactId, messages: formatted });
+  });
+
+  socket.on('chat:message', (data: { to: string; text?: string; mediaUrl?: string; mediaType?: 'image' | 'drawing' | 'audio'; color?: string; senderPublicKey?: string }) => {
+    const sender = onlineUsers.get(socket.id);
+    const receiver = onlineUsers.get(data.to);
+    if (!sender || isRateLimited(socket.id)) return;
+
+    if (data.senderPublicKey && !sender.publicKey) {
+      sender.publicKey = data.senderPublicKey;
+      onlineUsers.set(socket.id, sender);
+    }
+
+    const safeText = (data.text || '').slice(0, 8000);
+    const timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+    if (receiver) {
+      saveMessageToDb({
+        senderEmail: sender.email,
+        senderName: sender.username,
+        receiverEmail: receiver.email,
+        text: safeText,
+        mediaUrl: data.mediaUrl,
+        mediaType: data.mediaType,
+        color: data.color,
+        isRead: true,
+        timestamp
+      });
+    }
+
+    io.to(data.to).emit('chat:message', {
+      fromId: socket.id,
+      senderName: sender.username,
+      text: safeText,
+      mediaUrl: data.mediaUrl,
+      mediaType: data.mediaType,
+      color: data.color || '#1e293b',
+      timestamp,
+      senderPublicKey: sender.publicKey || data.senderPublicKey
+    });
+  });
+
+  socket.on('chat:typing', (data: { to: string; isTyping: boolean }) => {
+    const sender = onlineUsers.get(socket.id);
+    if (sender) {
+      io.to(data.to).emit('chat:typing', { fromId: socket.id, senderName: sender.username, isTyping: Boolean(data.isTyping) });
+    }
+  });
+
+  socket.on('chat:nudge', (data: { to: string }) => {
+    const sender = onlineUsers.get(socket.id);
+    if (!sender) return;
+
+    const now = Date.now();
+    if (now - (lastNudgeAt.get(socket.id) || 0) < 8000) return;
+    lastNudgeAt.set(socket.id, now);
+
+    io.to(data.to).emit('chat:nudge', { fromId: socket.id, senderName: sender.username });
+  });
+
+  socket.on('chat:wink', (data: { to: string; winkEmoji: string; winkName: string }) => {
+    const sender = onlineUsers.get(socket.id);
+    if (sender && !isRateLimited(socket.id)) {
+      io.to(data.to).emit('chat:wink', { fromId: socket.id, senderName: sender.username, winkEmoji: data.winkEmoji, winkName: data.winkName });
+    }
+  });
+
+  socket.on('game:invite', (data: { to: string; gameType: 'tictactoe' | 'checkers' }) => {
+    const sender = onlineUsers.get(socket.id);
+    if (sender) {
+      io.to(data.to).emit('game:invite', { fromId: socket.id, senderName: sender.username, gameType: data.gameType });
+    }
+  });
+
+  socket.on('game:accept', (data: { to: string; gameType: 'tictactoe' | 'checkers' }) => {
+    io.to(data.to).emit('game:start', { opponentId: socket.id, gameType: data.gameType, myTurn: true });
+    socket.emit('game:start', { opponentId: data.to, gameType: data.gameType, myTurn: false });
+  });
+
+  socket.on('game:move', (data: { to: string; board: unknown; nextTurn: boolean; winner?: string }) => {
+    io.to(data.to).emit('game:move', { board: data.board, myTurn: data.nextTurn, winner: data.winner });
+  });
+
+  socket.on('group:create', (data: { roomId: string; roomName: string; memberIds: string[] }) => {
+    const creator = onlineUsers.get(socket.id);
+    if (!creator || !Array.isArray(data.memberIds)) return;
+
+    const safeRoomName = (data.roomName || 'Sala Grupal').trim().slice(0, 40);
+    socket.join(data.roomId);
+    const groupInfo = {
+      id: data.roomId,
+      name: safeRoomName,
+      members: [creator.username, ...data.memberIds.map((id) => onlineUsers.get(id)?.username || 'Usuario')]
+    };
+
+    socket.emit('group:joined', groupInfo);
+    data.memberIds.forEach((memberId) => {
+      const memberSocket = io.sockets.sockets.get(memberId);
+      if (memberSocket) {
+        memberSocket.join(data.roomId);
+        memberSocket.emit('group:joined', groupInfo);
+      }
+    });
+  });
+
+  socket.on('group:leave', (data: { roomId: string }) => {
+    if (data?.roomId) {
+      socket.leave(data.roomId);
+    }
+  });
+
+  socket.on('group:message', (data: { roomId: string; text?: string; mediaUrl?: string; mediaType?: 'image' | 'drawing' | 'audio'; color?: string }) => {
+    const sender = onlineUsers.get(socket.id);
+    if (!sender || isRateLimited(socket.id) || !socket.rooms.has(data.roomId)) return;
+
+    socket.to(data.roomId).emit('group:message', {
+      roomId: data.roomId,
+      fromId: socket.id,
+      senderName: sender.username,
+      text: (data.text || '').slice(0, 4000),
+      mediaUrl: data.mediaUrl,
+      mediaType: data.mediaType,
+      color: data.color || '#1e293b',
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    });
+  });
+
+  socket.on('call:offer', (data: { to: string; offer: unknown; withVideo: boolean }) => {
+    const sender = onlineUsers.get(socket.id);
+    if (sender) {
+      io.to(data.to).emit('call:offer', { fromId: socket.id, senderName: sender.username, offer: data.offer, withVideo: data.withVideo });
+    }
+  });
+
+  socket.on('call:answer', (data: { to: string; answer: unknown }) => {
+    io.to(data.to).emit('call:answer', { fromId: socket.id, answer: data.answer });
+  });
+
+  socket.on('call:ice-candidate', (data: { to: string; candidate: unknown }) => {
+    io.to(data.to).emit('call:ice-candidate', { fromId: socket.id, candidate: data.candidate });
+  });
+
+  socket.on('call:end', (data: { to: string }) => {
+    io.to(data.to).emit('call:end', { fromId: socket.id });
+  });
+
+  socket.on('story:create', (data: { mediaUrl?: string; caption?: string; bgColor?: string }) => {
+    const user = onlineUsers.get(socket.id);
+    if (!user || isRateLimited(socket.id)) return;
+    createStoryInDb({
+      userEmail: user.email,
+      username: user.username,
+      avatar: user.avatar,
+      mediaUrl: data.mediaUrl,
+      caption: (data.caption || '').slice(0, 200),
+      bgColor: data.bgColor
+    });
+    io.emit('stories:update', getActiveStories());
+  });
+
+  socket.on('disconnect', () => {
+    onlineUsers.delete(socket.id);
+    messageTimestamps.delete(socket.id);
+    lastNudgeAt.delete(socket.id);
+    io.emit('users:update', Array.from(onlineUsers.values()));
+  });
+});
+
+const PORT = Number(process.env.PORT) || 3001;
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`🚀 Servidor Kovio+ Messenger en producción corriendo en puerto ${PORT}`);
+});

@@ -1,0 +1,834 @@
+﻿import React, { useState, useEffect, useRef } from 'react';
+import { io, Socket } from 'socket.io-client';
+import { ChatPanel, type UserSession, type ChatMessage, type GroupRoom } from './components/ChatPanel';
+import { parseMsnEmoticons } from './utils/msnEmoticons';
+import { type MsnStory } from './components/MsnStoriesBar';
+import { KovioLogo, KovioLoadingAstronauts } from './components/KovioLogo';
+import { getOrCreateE2EEKeys, encryptMessageE2EE, decryptMessageE2EE } from './utils/e2eeCrypto';
+import { COUNTRY_DIAL_CODES } from './utils/countryCodes';
+import { User, Lock, Eye, EyeOff, Smartphone } from 'lucide-react';
+
+function playSynthMsnNudge() {
+  const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const ctx = new AudioCtx();
+  const now = ctx.currentTime;
+  const pulses = [0, 0.09, 0.18, 0.30, 0.39, 0.48];
+
+  pulses.forEach((offset, idx) => {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(idx % 2 === 0 ? 135 : 165, now + offset);
+    osc.frequency.exponentialRampToValueAtTime(95, now + offset + 0.07);
+
+    gain.gain.setValueAtTime(0.01, now + offset);
+    gain.gain.linearRampToValueAtTime(0.45, now + offset + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.075);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now + offset);
+    osc.stop(now + offset + 0.08);
+  });
+}
+
+function playMsnSound(type: 'nudge' | 'message' | 'login' | 'wink' | 'call') {
+  const soundFiles: Partial<Record<typeof type, string>> = {
+    nudge: '/sounds/nudge.mp3',
+    message: '/sounds/message.mp3',
+    login: '/sounds/login.mp3'
+  };
+
+  if (soundFiles[type]) {
+    const audio = new Audio(soundFiles[type]);
+    audio.volume = 0.85;
+    audio.play().catch(() => {
+      if (type === 'nudge') playSynthMsnNudge();
+    });
+    return;
+  }
+
+  const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const ctx = new AudioCtx();
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+  osc.type = 'triangle';
+  osc.frequency.setValueAtTime(type === 'call' ? 880 : 740, ctx.currentTime);
+  gain.gain.setValueAtTime(0.22, ctx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.4);
+  osc.start();
+  osc.stop(ctx.currentTime + 0.42);
+}
+
+export default function App() {
+  const [socket, setSocket] = useState<Socket | null>(null);
+  const [currentUser, setCurrentUser] = useState<Omit<UserSession, 'id'> | null>(null);
+  const [users, setUsers] = useState<UserSession[]>([]);
+  const [stories, setStories] = useState<MsnStory[]>([]);
+  const [selectedContact, setSelectedContact] = useState<UserSession | null>(null);
+  const [groups, setGroups] = useState<GroupRoom[]>([]);
+  const [selectedGroup, setSelectedGroup] = useState<GroupRoom | null>(null);
+  const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({});
+  const [inputText, setInputText] = useState('');
+  const [isNudging, setIsNudging] = useState(false);
+  const [activeWink, setActiveWink] = useState<{ emoji: string; name: string; sender: string } | null>(null);
+  const [gameInvite, setGameInvite] = useState<{ fromId: string; senderName: string; gameType: 'tictactoe' | 'checkers' } | null>(null);
+  const [activeGame, setActiveGame] = useState<{ opponentId: string; gameType: 'tictactoe' | 'checkers'; myTurn: boolean } | null>(null);
+  const [incomingCall, setIncomingCall] = useState<{ fromId: string; senderName: string; offer: RTCSessionDescriptionInit; withVideo: boolean } | null>(null);
+  const [activeCall, setActiveCall] = useState<{ opponentId: string; opponentName: string; isCaller: boolean; withVideo: boolean; offer?: RTCSessionDescriptionInit | null } | null>(null);
+  const [typingUser, setTypingUser] = useState<string | null>(null);
+  const [toastUser, setToastUser] = useState<UserSession | null>(null);
+
+  const [username, setUsername] = useState('');
+  const [email, setEmail] = useState('');
+  const [dialCode, setDialCode] = useState('+34');
+  const [password, setPassword] = useState('');
+  const [smsCode, setSmsCode] = useState('');
+  const [smsSentInfo, setSmsSentInfo] = useState<{ phone: string; demoCode?: string } | null>(null);
+  const [showPassword, setShowPassword] = useState(false);
+  const [rememberMe, setRememberMe] = useState(true);
+  const [isRegisterMode, setIsRegisterMode] = useState(false);
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [status, setStatus] = useState<UserSession['status']>('online');
+
+  const e2eeKeysRef = useRef<{ privateKey: CryptoKey; publicKeyJwk: string } | null>(null);
+  const peerKeysRef = useRef<Record<string, string>>({});
+
+  useEffect(() => {
+    const serverUrl = import.meta.env.VITE_SERVER_URL || 'http://localhost:3001';
+    const newSocket = io(serverUrl);
+    setSocket(newSocket);
+
+    getOrCreateE2EEKeys().then((keys) => {
+      e2eeKeysRef.current = keys;
+
+      const saved = localStorage.getItem('kovio_session_data');
+      localStorage.removeItem('msn_remembered_user');
+
+      if (saved) {
+        try {
+          const parsed = JSON.parse(saved);
+          if (parsed.username) setUsername(parsed.username);
+          if (parsed.email) setEmail(parsed.email);
+          if (parsed.status) setStatus(parsed.status);
+
+          if (parsed.sessionToken) {
+            newSocket.emit('user:login', {
+              username: parsed.username || '',
+              email: parsed.email || '',
+              sessionToken: parsed.sessionToken,
+              status: parsed.status || 'online',
+              publicKey: keys.publicKeyJwk
+            });
+          }
+        } catch {
+          localStorage.removeItem('kovio_session_data');
+        }
+      }
+    });
+
+    newSocket.on('auth:token_expired', () => {
+      localStorage.removeItem('kovio_session_data');
+      setIsLoggingIn(false);
+    });
+
+    newSocket.on('auth:sms_sent', (info: { phone: string; demoCode?: string }) => {
+      setLoginError(null);
+      setSmsSentInfo(info);
+    });
+
+    newSocket.on('user:login_success', (user: UserSession & { sessionToken?: string }) => {
+      setLoginError(null);
+      setSmsSentInfo(null);
+      setIsLoggingIn(true);
+
+      if (user.sessionToken) {
+        localStorage.setItem(
+          'kovio_session_data',
+          JSON.stringify({
+            username: user.username,
+            email: user.email,
+            status: user.status,
+            sessionToken: user.sessionToken
+          })
+        );
+      }
+
+      if (e2eeKeysRef.current) {
+        newSocket.emit('user:update', { publicKey: e2eeKeysRef.current.publicKeyJwk });
+      }
+      if (user.status !== 'offline') playMsnSound('login');
+      setTimeout(() => {
+        setIsLoggingIn(false);
+        setCurrentUser(user);
+      }, 3000);
+    });
+
+    newSocket.on('user:login_error', (msg: string) => {
+      setIsLoggingIn(false);
+      setLoginError(msg);
+    });
+    newSocket.on('users:update', (u: UserSession[]) => {
+      u.forEach((item) => {
+        const maybeKey = (item as UserSession & { publicKey?: string }).publicKey;
+        if (maybeKey) peerKeysRef.current[item.id] = maybeKey;
+      });
+      setUsers(u);
+      setSelectedContact((curr) => (curr ? u.find((item) => item.id === curr.id) || curr : null));
+    });
+    newSocket.on('stories:update', (list: MsnStory[]) => setStories(list));
+
+    newSocket.on('user:signin_toast', (u: UserSession) => {
+      playMsnSound('login');
+      setToastUser(u);
+      setTimeout(() => setToastUser(null), 4000);
+    });
+    newSocket.on('chat:history', async (data: { contactId: string; messages: ChatMessage[] }) => {
+      const peerPub = peerKeysRef.current[data.contactId];
+      const privKey = e2eeKeysRef.current?.privateKey || null;
+      const decryptedList = await Promise.all(
+        data.messages.map(async (m) => ({
+          ...m,
+          text: m.text ? await decryptMessageE2EE(m.text, privKey, peerPub) : m.text
+        }))
+      );
+      setMessages((p) => ({ ...p, [data.contactId]: decryptedList }));
+    });
+    newSocket.on('chat:message', async (msg: ChatMessage & { senderPublicKey?: string }) => {
+      playMsnSound('message');
+      if (msg.senderPublicKey) {
+        peerKeysRef.current[msg.fromId] = msg.senderPublicKey;
+      }
+      const peerPub = peerKeysRef.current[msg.fromId];
+      const privKey = e2eeKeysRef.current?.privateKey || null;
+      const plainText = msg.text ? await decryptMessageE2EE(msg.text, privKey, peerPub) : msg.text;
+      setMessages((p) => ({ ...p, [msg.fromId]: [...(p[msg.fromId] || []), { ...msg, text: plainText }] }));
+    });
+
+    newSocket.on('chat:typing', (d: { senderName: string; isTyping: boolean }) => setTypingUser(d.isTyping ? d.senderName : null));
+    newSocket.on('chat:nudge', (d: { fromId: string; senderName: string }) => {
+      playMsnSound('nudge');
+      setIsNudging(true);
+      setTimeout(() => setIsNudging(false), 650);
+      setMessages((p) => ({
+        ...p,
+        [d.fromId]: [...(p[d.fromId] || []), { fromId: d.fromId, senderName: d.senderName, text: `⚡ ¡${d.senderName} acaba de enviar un zumbido!`, timestamp: '', isSystem: true }]
+      }));
+    });
+    newSocket.on('chat:wink', (d: { fromId: string; senderName: string; winkEmoji: string; winkName: string }) => {
+      playMsnSound('wink');
+      setActiveWink({ emoji: d.winkEmoji, name: d.winkName, sender: d.senderName });
+      setTimeout(() => setActiveWink(null), 2600);
+      setMessages((p) => ({
+        ...p,
+        [d.fromId]: [...(p[d.fromId] || []), { fromId: d.fromId, senderName: d.senderName, text: `${d.winkEmoji} ${d.senderName} envió un guiño: ${d.winkName}`, timestamp: '', isSystem: true }]
+      }));
+    });
+    newSocket.on('game:invite', (d: { fromId: string; senderName: string; gameType: 'tictactoe' | 'checkers' }) => {
+      playMsnSound('wink');
+      setGameInvite(d);
+      setUsers((currUsers) => {
+        const inviter = currUsers.find((u) => u.id === d.fromId);
+        if (inviter) handleSelectContact(inviter, newSocket);
+        return currUsers;
+      });
+    });
+    newSocket.on('game:start', (d: { opponentId: string; gameType: 'tictactoe' | 'checkers'; myTurn: boolean }) => {
+      setGameInvite(null);
+      setActiveGame(d);
+    });
+    newSocket.on('call:offer', (d: { fromId: string; senderName: string; offer: RTCSessionDescriptionInit; withVideo: boolean }) => {
+      playMsnSound('call');
+      setIncomingCall(d);
+      setUsers((currUsers) => {
+        const caller = currUsers.find((u) => u.id === d.fromId);
+        if (caller) handleSelectContact(caller, newSocket);
+        return currUsers;
+      });
+    });
+    newSocket.on('group:joined', (group: GroupRoom) => {
+      playMsnSound('login');
+      setGroups((prev) => (prev.some((g) => g.id === group.id) ? prev : [...prev, group]));
+      setSelectedContact(null);
+      setSelectedGroup(group);
+    });
+    newSocket.on('group:message', (msg: ChatMessage & { roomId: string }) => {
+      playMsnSound('message');
+      setMessages((p) => ({ ...p, [msg.roomId]: [...(p[msg.roomId] || []), msg] }));
+    });
+
+    return () => { newSocket.disconnect(); };
+  }, []);
+
+  const handleSelectContact = (contact: UserSession | null, activeSock: Socket | null = socket) => {
+    setSelectedContact(contact);
+    if (contact && activeSock) {
+      activeSock.emit('chat:history', { contactId: contact.id, contactEmail: contact.email });
+    }
+  };
+
+  const isPhoneInput = /^\+?\d[\d\s-]{2,18}$/.test(email.trim());
+
+  const getFullPhoneOrEmail = () => {
+    const raw = email.trim();
+    if (!isPhoneInput) return raw;
+    const digits = raw.replace(/[^\d+]/g, '');
+    return digits.startsWith('+') ? digits : `${dialCode}${digits}`;
+  };
+
+  const handleSendSmsCode = () => {
+    if (!socket || !isPhoneInput) return;
+    setLoginError(null);
+    socket.emit('auth:send_sms_code', { phone: getFullPhoneOrEmail() });
+  };
+
+  const handleLogin = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!socket) return;
+
+    const cleanNick = username.trim() || (email.includes('@') ? email.split('@')[0] : 'Usuario');
+    const finalIdentifier = getFullPhoneOrEmail() || `${cleanNick.toLowerCase()}@hotmail.com`;
+    const finalPassword = password.trim();
+
+    if (isRegisterMode) {
+      const strongRegex = /^(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,}$/;
+      if (!strongRegex.test(finalPassword)) {
+        setLoginError('La contraseña debe tener mínimo 8 caracteres, una mayúscula, un número y un símbolo.');
+        return;
+      }
+      if (isPhoneInput && smsCode.trim().length !== 6) {
+        setLoginError('Pulsa "Enviar SMS" e introduce el código de 6 dígitos recibido.');
+        return;
+      }
+    }
+
+    if (!rememberMe) {
+      localStorage.removeItem('kovio_session_data');
+    }
+
+    socket.emit('user:login', {
+      username: cleanNick,
+      email: finalIdentifier,
+      password: finalPassword,
+      smsCode: smsCode.trim(),
+      isRegister: isRegisterMode,
+      status,
+      avatar: cleanNick,
+      publicKey: e2eeKeysRef.current?.publicKeyJwk
+    });
+  };
+
+  const handleSendMessage = async (payload: { text?: string; mediaUrl?: string; mediaType?: 'image' | 'drawing' | 'audio' | 'video' | 'file'; fileName?: string; color?: string }) => {
+    const targetId = selectedGroup ? selectedGroup.id : selectedContact?.id;
+    if (!targetId || !socket || !currentUser) return;
+    const formattedText = payload.text ? parseMsnEmoticons(payload.text) : '';
+
+    if (selectedGroup) {
+      socket.emit('group:message', { roomId: selectedGroup.id, ...payload, text: formattedText });
+    } else if (selectedContact) {
+      let wireText = formattedText;
+      const peerPub = peerKeysRef.current[selectedContact.id];
+      const myKeys = e2eeKeysRef.current;
+
+      if (formattedText && myKeys && peerPub) {
+        wireText = await encryptMessageE2EE(formattedText, myKeys.privateKey, peerPub);
+      }
+
+      socket.emit('chat:message', {
+        to: selectedContact.id,
+        ...payload,
+        text: wireText,
+        senderPublicKey: myKeys?.publicKeyJwk
+      });
+      socket.emit('chat:typing', { to: selectedContact.id, isTyping: false });
+    }
+    const myMsg: ChatMessage = {
+      fromId: 'me',
+      senderName: currentUser.username,
+      text: formattedText,
+      mediaUrl: payload.mediaUrl,
+      mediaType: payload.mediaType,
+      color: payload.color,
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    };
+    setMessages((p) => ({ ...p, [targetId]: [...(p[targetId] || []), myMsg] }));
+  };
+
+  const handleSendNudge = () => {
+    if (!selectedContact || !socket || !currentUser) return;
+    socket.emit('chat:nudge', { to: selectedContact.id });
+    playMsnSound('nudge');
+    setIsNudging(true);
+    setTimeout(() => setIsNudging(false), 650);
+    setMessages((p) => ({ ...p, [selectedContact.id]: [...(p[selectedContact.id] || []), { fromId: 'me', senderName: currentUser.username, text: '⚡ Acabas de enviar un zumbido.', timestamp: '', isSystem: true }] }));
+  };
+
+  const handleSendWink = (winkEmoji: string, winkName: string) => {
+    if (!selectedContact || !socket || !currentUser) return;
+    socket.emit('chat:wink', { to: selectedContact.id, winkEmoji, winkName });
+    playMsnSound('wink');
+    setActiveWink({ emoji: winkEmoji, name: winkName, sender: 'Tú' });
+    setTimeout(() => setActiveWink(null), 2600);
+    setMessages((p) => ({ ...p, [selectedContact.id]: [...(p[selectedContact.id] || []), { fromId: 'me', senderName: currentUser.username, text: `${winkEmoji} Enviaste un guiño: ${winkName}`, timestamp: '', isSystem: true }] }));
+  };
+
+  if (!currentUser) {
+    const isConnected = status !== 'offline';
+
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4 relative overflow-hidden bg-gradient-to-b from-[#cdeeff] via-[#e2f5ff] to-[#bfe6fb]">
+        <div className="absolute top-10 left-14 w-32 h-32 rounded-full bg-white/45 border border-white/90 shadow-[inset_0_6px_16px_rgba(255,255,255,0.95),0_8px_20px_rgba(14,165,233,0.1)] pointer-events-none" />
+        <div className="absolute top-28 left-44 w-10 h-10 rounded-full bg-sky-200/40 border border-white pointer-events-none" />
+        <div className="absolute bottom-12 right-16 w-40 h-40 rounded-full bg-white/45 border border-white/90 shadow-[inset_0_6px_18px_rgba(255,255,255,0.95),0_8px_24px_rgba(14,165,233,0.12)] pointer-events-none" />
+        <div className="absolute bottom-36 right-52 w-12 h-12 rounded-full bg-emerald-200/35 border border-white pointer-events-none" />
+        <div className="absolute top-1/3 right-1/4 w-16 h-16 rounded-full bg-white/55 border border-white shadow-[inset_0_3px_8px_rgba(255,255,255,0.9)] pointer-events-none" />
+        <div className="absolute bottom-1/4 left-1/4 w-20 h-20 rounded-full bg-white/45 border border-white/85 pointer-events-none" />
+
+        <form
+          onSubmit={handleLogin}
+          className="relative w-full max-w-[355px] overflow-hidden bg-gradient-to-b from-white via-[#f5fbff] to-[#d9f0fc] backdrop-blur-xl rounded-[38px] shadow-[0_24px_55px_rgba(2,132,199,0.24),inset_0_2px_4px_rgba(255,255,255,1)] border-[2.5px] border-white px-6 py-7 flex flex-col items-center"
+        >
+          <svg
+            viewBox="0 0 400 140"
+            className="absolute bottom-0 inset-x-0 w-full h-36 pointer-events-none opacity-75"
+            preserveAspectRatio="none"
+          >
+            <path
+              d="M0,45 C110,95 260,5 400,55 L400,140 L0,140 Z"
+              fill="url(#cardWaveGrad)"
+            />
+            <defs>
+              <linearGradient id="cardWaveGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stopColor="#bae6fd" stopOpacity="0.65" />
+                <stop offset="100%" stopColor="#7dd3fc" stopOpacity="0.45" />
+              </linearGradient>
+            </defs>
+          </svg>
+
+          <div className="absolute top-8 left-7 w-7 h-7 rounded-full bg-gradient-to-br from-white/90 to-sky-200/50 border border-white shadow-xs pointer-events-none" />
+          <div className="absolute top-20 left-5 w-3.5 h-3.5 rounded-full bg-white/80 border border-sky-200 pointer-events-none" />
+          <div className="absolute top-10 right-6 w-14 h-14 rounded-full bg-gradient-to-br from-white/80 to-sky-200/40 border border-white/90 shadow-xs pointer-events-none" />
+          <div className="absolute top-28 right-8 w-5 h-5 rounded-full bg-emerald-200/50 border border-white pointer-events-none" />
+          <div className="absolute bottom-24 left-4 w-9 h-9 rounded-full bg-sky-200/40 border border-white/90 pointer-events-none" />
+          <div className="absolute bottom-14 right-5 w-11 h-11 rounded-full bg-white/60 border border-white pointer-events-none" />
+
+          <svg viewBox="0 0 24 24" className="w-4 h-4 text-white drop-shadow-[0_0_4px_#38bdf8] absolute top-12 left-16 pointer-events-none animate-pulse">
+            <path fill="currentColor" d="M12 1 L14.5 9.5 L23 12 L14.5 14.5 L12 23 L9.5 14.5 L1 12 L9.5 9.5 Z" />
+          </svg>
+          <svg viewBox="0 0 24 24" className="w-3.5 h-3.5 text-sky-300 drop-shadow-[0_0_3px_#ffffff] absolute top-24 right-14 pointer-events-none">
+            <path fill="currentColor" d="M12 1 L14.5 9.5 L23 12 L14.5 14.5 L12 23 L9.5 14.5 L1 12 L9.5 9.5 Z" />
+          </svg>
+          <svg viewBox="0 0 24 24" className="w-3 h-3 text-emerald-300 drop-shadow-[0_0_3px_#ffffff] absolute top-40 left-10 pointer-events-none">
+            <path fill="currentColor" d="M12 1 L14.5 9.5 L23 12 L14.5 14.5 L12 23 L9.5 14.5 L1 12 L9.5 9.5 Z" />
+          </svg>
+          <svg viewBox="0 0 24 24" className="w-3.5 h-3.5 text-white drop-shadow-[0_0_4px_#22c55e] absolute bottom-20 right-12 pointer-events-none animate-pulse">
+            <path fill="currentColor" d="M12 1 L14.5 9.5 L23 12 L14.5 14.5 L12 23 L9.5 14.5 L1 12 L9.5 9.5 Z" />
+          </svg>
+
+          {isLoggingIn ? (
+            <div className="relative z-10 w-full">
+              <KovioLoadingAstronauts />
+            </div>
+          ) : (
+            <div className="relative z-10 w-full flex flex-col items-center">
+              <KovioLogo isConnected={isConnected} />
+
+              <div className="mt-3 text-center relative">
+                <h1 className="text-[44px] leading-none font-black tracking-tight bg-gradient-to-r from-[#0284c7] via-[#0ea5e9] to-[#22c55e] bg-clip-text text-transparent drop-shadow-[0_2px_3px_rgba(14,165,233,0.18)]">
+                  Kovio<sup className="text-2xl text-[#22c55e] font-black ml-0.5">+</sup>
+                </h1>
+                <p className="text-xs font-semibold text-[#3b6e8c] mt-1">Conecta con tu mundo</p>
+              </div>
+              {loginError && (
+                <div className="w-full mt-3 text-xs text-red-700 bg-red-50 border border-red-300 rounded-xl px-3 py-2 font-medium text-center">
+                  ⚠️ {loginError}
+                </div>
+              )}
+
+              {smsSentInfo && (
+                <div className="w-full mt-3 text-[11px] text-sky-900 bg-sky-50 border border-sky-300 rounded-xl px-3 py-2 font-medium text-center">
+                  📱 Código SMS enviado a <b>{smsSentInfo.phone}</b>.
+                  {smsSentInfo.demoCode && (
+                    <span className="block mt-0.5 text-emerald-700 font-bold">
+                      (Modo prueba local: tu código es {smsSentInfo.demoCode})
+                    </span>
+                  )}
+                </div>
+              )}
+
+              <div className="w-full mt-4 bg-white/80 backdrop-blur-md rounded-[26px] p-4 border border-white shadow-[0_4px_16px_rgba(14,116,144,0.06),inset_0_1px_3px_rgba(255,255,255,1)] space-y-2.5">
+                {isRegisterMode && (
+                  <div className="relative flex items-center bg-white border border-[#bae6fd] rounded-xl shadow-[inset_0_1px_2px_rgba(2,132,199,0.06)] focus-within:border-[#38bdf8]">
+                    <User className="w-4 h-4 text-[#7dd3fc] ml-3.5 shrink-0" />
+                    <input
+                      type="text"
+                      required
+                      placeholder="Tu Nick (Ej. Jonatan)"
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      className="w-full px-3 py-2.5 text-xs font-medium text-slate-700 bg-transparent focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                <div className="relative flex items-center bg-white border border-[#bae6fd] rounded-xl shadow-[inset_0_1px_2px_rgba(2,132,199,0.06)] focus-within:border-[#38bdf8] pr-1.5">
+                  {isPhoneInput ? (
+                    <select
+                      value={dialCode}
+                      onChange={(e) => setDialCode(e.target.value)}
+                      aria-label="Código de país"
+                      className="ml-1.5 pl-1.5 pr-1 py-1.5 text-[11px] font-bold text-[#0369a1] bg-sky-50 border border-sky-200 rounded-lg focus:outline-none cursor-pointer shrink-0 max-w-[94px]"
+                    >
+                      {COUNTRY_DIAL_CODES.map((c) => (
+                        <option key={`${c.iso}-${c.dial}`} value={c.dial}>
+                          {c.flag} {c.dial} ({c.name})
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <User className="w-4 h-4 text-[#7dd3fc] ml-3.5 shrink-0" />
+                  )}
+                  <input
+                    type="text"
+                    required
+                    placeholder="Usuario, correo o teléfono"
+                    value={email}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      setSmsSentInfo(null);
+                      if (!isRegisterMode && e.target.value.includes('@')) {
+                        setUsername(e.target.value.split('@')[0]);
+                      }
+                    }}
+                    className="w-full px-2.5 py-2.5 text-xs font-medium text-slate-700 bg-transparent focus:outline-none min-w-0"
+                  />
+                  {isRegisterMode && isPhoneInput && (
+                    <button
+                      type="button"
+                      onClick={handleSendSmsCode}
+                      className="shrink-0 px-2.5 py-1.5 rounded-lg bg-sky-100 hover:bg-sky-200 text-[#0369a1] font-bold text-[10px] cursor-pointer transition"
+                    >
+                      Enviar SMS
+                    </button>
+                  )}
+                </div>
+
+                {isRegisterMode && isPhoneInput && (
+                  <div className="relative flex items-center bg-white border border-emerald-300 rounded-xl shadow-[inset_0_1px_2px_rgba(34,197,94,0.08)] focus-within:border-emerald-500 px-3.5 py-2">
+                    <Smartphone className="w-4 h-4 text-emerald-500 mr-2.5 shrink-0" />
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      required
+                      placeholder="Código SMS de 6 dígitos"
+                      value={smsCode}
+                      onChange={(e) => setSmsCode(e.target.value.replace(/\D/g, ''))}
+                      className="w-full text-xs font-bold tracking-[0.25em] text-slate-700 bg-transparent focus:outline-none"
+                    />
+                  </div>
+                )}
+                <div className="relative flex items-center bg-white border border-[#bae6fd] rounded-xl shadow-[inset_0_1px_2px_rgba(2,132,199,0.06)] focus-within:border-[#38bdf8] px-3.5 py-1.5">
+                  <Lock className="w-4 h-4 text-[#7dd3fc] mr-2.5 shrink-0" />
+                  <div className="flex-1 flex flex-col">
+                    <span className="text-[9px] font-semibold text-slate-400 leading-tight">Contraseña</span>
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      placeholder="••••••••••"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      className="w-full text-xs font-bold text-slate-700 bg-transparent focus:outline-none leading-tight tracking-wider"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((s) => !s)}
+                    className="text-slate-400 hover:text-[#0284c7] cursor-pointer ml-2"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+
+                {isRegisterMode && (
+                  <div className="px-2.5 py-1.5 rounded-xl bg-sky-50/90 border border-sky-200/80 text-[10px] space-y-0.5">
+                    <p className="font-bold text-sky-900">Requisitos de contraseña segura:</p>
+                    <div className="grid grid-cols-2 gap-x-2 text-slate-500">
+                      <span className={password.length >= 8 ? 'text-emerald-600 font-bold' : ''}>
+                        {password.length >= 8 ? '✓' : '•'} Mínimo 8 caracteres
+                      </span>
+                      <span className={/[A-Z]/.test(password) ? 'text-emerald-600 font-bold' : ''}>
+                        {/[A-Z]/.test(password) ? '✓' : '•'} Una mayúscula (A-Z)
+                      </span>
+                      <span className={/\d/.test(password) ? 'text-emerald-600 font-bold' : ''}>
+                        {/\d/.test(password) ? '✓' : '•'} Un número (0-9)
+                      </span>
+                      <span className={/[^A-Za-z0-9]/.test(password) ? 'text-emerald-600 font-bold' : ''}>
+                        {/[^A-Za-z0-9]/.test(password) ? '✓' : '•'} Un símbolo (!@#$...)
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between bg-white border border-[#bae6fd] rounded-xl px-3.5 py-2 text-xs shadow-[inset_0_1px_2px_rgba(2,132,199,0.06)]">
+                  <span className="text-slate-500 font-medium flex items-center gap-2">
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full ${
+                        status === 'online'
+                          ? 'bg-[#22c55e] shadow-[0_0_6px_#22c55e]'
+                          : status === 'busy'
+                          ? 'bg-red-500 shadow-[0_0_6px_#ef4444]'
+                          : status === 'away'
+                          ? 'bg-amber-400 shadow-[0_0_6px_#fbbf24]'
+                          : 'bg-slate-400'
+                      }`}
+                    />
+                    Estado inicial:
+                  </span>
+                  <select
+                    value={status}
+                    onChange={(e) => setStatus(e.target.value as UserSession['status'])}
+                    className="font-bold text-slate-700 bg-transparent focus:outline-none cursor-pointer"
+                  >
+                    <option value="online">Conectado</option>
+                    <option value="busy">Ocupado</option>
+                    <option value="away">Ausente</option>
+                    <option value="offline">Desconectado</option>
+                  </select>
+                </div>
+
+                <div className="flex items-center justify-between text-[11px] px-0.5 pt-0.5">
+                  <label className="flex items-center gap-1.5 text-slate-500 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={rememberMe}
+                      onChange={(e) => setRememberMe(e.target.checked)}
+                      className="rounded border-sky-300 text-sky-600 focus:ring-0 cursor-pointer"
+                    />
+                    Recordar sesión
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      alert('Para recuperar acceso o crear una cuenta con otro correo/teléfono, pulsa en "Regístrate" abajo.')
+                    }
+                    className="font-bold text-[#0369a1] hover:underline cursor-pointer"
+                  >
+                    Olvidé mi contraseña
+                  </button>
+                </div>
+
+                <button
+                  type="submit"
+                  className="w-full py-2.5 mt-1 rounded-full font-bold text-sm text-white relative overflow-hidden shadow-[0_8px_18px_rgba(14,165,233,0.35),inset_0_1px_1px_rgba(255,255,255,0.95)] bg-gradient-to-r from-[#0284c7] via-[#0ea5e9] to-[#22c55e] hover:brightness-105 active:scale-[0.99] transition cursor-pointer"
+                >
+                  <span className="absolute inset-x-3 top-0.5 h-1/2 bg-gradient-to-b from-white/50 to-white/10 rounded-full pointer-events-none" />
+                  <span className="relative drop-shadow-xs">
+                    {isRegisterMode ? 'Registrarse' : 'Iniciar sesión'}
+                  </span>
+                </button>
+              </div>
+
+              <div className="mt-4 text-center space-y-1">
+                <p className="text-[11px] text-slate-600">
+                  {isRegisterMode ? '¿Ya tienes cuenta?' : '¿No tienes cuenta?'}{' '}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsRegisterMode((prev) => !prev);
+                      setLoginError(null);
+                      setSmsSentInfo(null);
+                    }}
+                    className="font-bold text-[#0369a1] hover:underline cursor-pointer"
+                  >
+                    {isRegisterMode ? 'Iniciar sesión' : 'Regístrate'}
+                  </button>
+                </p>
+                <div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      alert('Kovio+ Messenger v1.0\n• Inicia sesión o regístrate con tu correo o número de teléfono.')
+                    }
+                    className="text-[11px] font-bold text-[#0369a1] hover:underline cursor-pointer"
+                  >
+                    Ayuda
+                  </button>
+                </div>
+                <p className="text-[10px] text-slate-400 font-medium pt-0.5">Kovio Messenger v1.0</p>
+              </div>
+            </div>
+          )}
+        </form>
+      </div>
+    );
+  }
+  const visibleUsers = users.filter((u) => u.id !== socket?.id && u.status !== 'offline');
+
+  return (
+    <div className="kovio-chat-wrapper min-h-screen relative overflow-hidden bg-gradient-to-br from-[#bce6ff] via-[#dff3ff] to-[#a9defc]">
+      <style>{`
+        @keyframes kovioFloatBubble {
+          0%, 100% { transform: translateY(0px) scale(1); }
+          50% { transform: translateY(-16px) scale(1.04); }
+        }
+        @keyframes kovioSparkle {
+          0%, 100% { opacity: 0.35; transform: scale(0.85) rotate(0deg); }
+          50% { opacity: 1; transform: scale(1.15) rotate(15deg); }
+        }
+        .kovio-chat-wrapper > div:last-child {
+          position: relative;
+          z-index: 10;
+        }
+        .kovio-chat-wrapper .bg-white {
+          background-color: rgba(255, 255, 255, 0.84) !important;
+          backdrop-filter: blur(14px);
+          border-color: rgba(255, 255, 255, 0.95) !important;
+          box-shadow: 0 18px 45px rgba(2, 132, 199, 0.16), inset 0 1px 2px rgba(255, 255, 255, 1) !important;
+        }
+        .kovio-chat-wrapper .msn-theme-sky {
+          background: linear-gradient(135deg, #0284c7 0%, #0ea5e9 55%, #22c55e 100%) !important;
+          position: relative;
+          overflow: hidden;
+        }
+        .kovio-chat-wrapper .msn-theme-sky::after {
+          content: '';
+          position: absolute;
+          top: -40%;
+          left: -10%;
+          width: 120%;
+          height: 85%;
+          background: linear-gradient(to bottom, rgba(255,255,255,0.45), rgba(255,255,255,0.05));
+          border-radius: 50%;
+          pointer-events: none;
+        }
+        .kovio-chat-wrapper .msn-btn-glossy,
+        .kovio-chat-wrapper button[type="submit"] {
+          background: linear-gradient(90deg, #0284c7 0%, #0ea5e9 55%, #22c55e 100%) !important;
+          color: #ffffff !important;
+          border: 1px solid rgba(255, 255, 255, 0.85) !important;
+          box-shadow: 0 4px 12px rgba(14, 165, 233, 0.28), inset 0 1px 1px rgba(255, 255, 255, 0.9) !important;
+          border-radius: 9999px !important;
+          transition: transform 0.15s ease, filter 0.15s ease !important;
+        }
+        .kovio-chat-wrapper .msn-btn-glossy:hover,
+        .kovio-chat-wrapper button[type="submit"]:hover {
+          filter: brightness(1.07);
+          transform: translateY(-1px);
+        }
+      `}</style>
+
+      <div
+        className="absolute top-8 left-8 w-36 h-36 rounded-full bg-white/45 border border-white shadow-[inset_0_6px_18px_rgba(255,255,255,0.95)] pointer-events-none"
+        style={{ animation: 'kovioFloatBubble 7s ease-in-out infinite' }}
+      />
+      <div
+        className="absolute bottom-10 right-10 w-44 h-44 rounded-full bg-white/40 border border-white shadow-[inset_0_6px_20px_rgba(255,255,255,0.95)] pointer-events-none"
+        style={{ animation: 'kovioFloatBubble 9s ease-in-out infinite 1.5s' }}
+      />
+      <div
+        className="absolute top-1/4 right-16 w-16 h-16 rounded-full bg-emerald-200/35 border border-white/90 pointer-events-none"
+        style={{ animation: 'kovioFloatBubble 6s ease-in-out infinite 0.8s' }}
+      />
+      <div
+        className="absolute bottom-1/3 left-12 w-20 h-20 rounded-full bg-sky-200/40 border border-white/90 pointer-events-none"
+        style={{ animation: 'kovioFloatBubble 8s ease-in-out infinite 2s' }}
+      />
+
+      <svg
+        viewBox="0 0 24 24"
+        className="w-5 h-5 text-white drop-shadow-[0_0_6px_#0ea5e9] absolute top-14 left-1/3 pointer-events-none"
+        style={{ animation: 'kovioSparkle 3.5s ease-in-out infinite' }}
+      >
+        <path fill="currentColor" d="M12 1 L14.5 9.5 L23 12 L14.5 14.5 L12 23 L9.5 14.5 L1 12 L9.5 9.5 Z" />
+      </svg>
+      <svg
+        viewBox="0 0 24 24"
+        className="w-4 h-4 text-emerald-200 drop-shadow-[0_0_6px_#22c55e] absolute bottom-16 right-1/3 pointer-events-none"
+        style={{ animation: 'kovioSparkle 4.2s ease-in-out infinite 1s' }}
+      >
+        <path fill="currentColor" d="M12 1 L14.5 9.5 L23 12 L14.5 14.5 L12 23 L9.5 14.5 L1 12 L9.5 9.5 Z" />
+      </svg>
+
+      <svg
+        viewBox="0 0 1440 220"
+        className="absolute bottom-0 inset-x-0 w-full h-44 pointer-events-none opacity-65"
+        preserveAspectRatio="none"
+      >
+        <path
+          d="M0,90 C360,180 720,10 1080,100 C1260,145 1380,115 1440,95 L1440,220 L0,220 Z"
+          fill="rgba(255, 255, 255, 0.45)"
+        />
+      </svg>
+
+      <ChatPanel
+        socket={socket}
+        currentUser={currentUser}
+        otherUsers={visibleUsers}
+        stories={stories}
+        onCreateStory={(data) => socket?.emit('story:create', data)}
+        selectedContact={selectedContact}
+        setSelectedContact={(c) => handleSelectContact(c)}
+        groups={groups}
+        selectedGroup={selectedGroup}
+        setSelectedGroup={setSelectedGroup}
+        onCreateGroup={(roomName, memberIds) => {
+          const roomId = `room_${Date.now()}`;
+          socket?.emit('group:create', { roomId, roomName, memberIds });
+        }}
+        onDeleteGroup={(roomId) => {
+          setGroups((prev) => prev.filter((g) => g.id !== roomId));
+          if (selectedGroup?.id === roomId) setSelectedGroup(null);
+          socket?.emit('group:leave', { roomId });
+        }}
+        messages={messages}
+        inputText={inputText}
+        setInputText={setInputText}
+        onUpdateProfile={(data) => {
+          setCurrentUser({ ...currentUser, ...data });
+          socket?.emit('user:update', data);
+        }}
+        onSendMessage={handleSendMessage}
+        onSendNudge={handleSendNudge}
+        onSendWink={handleSendWink}
+        onInviteGame={(gameType) => {
+          if (!selectedContact || !socket || !currentUser) return;
+          socket.emit('game:invite', { to: selectedContact.id, gameType });
+          setMessages((p) => ({
+            ...p,
+            [selectedContact.id]: [...(p[selectedContact.id] || []), { fromId: 'me', senderName: currentUser.username, text: `🎮 Invitaste a ${selectedContact.username} a jugar a ${gameType === 'checkers' ? 'Damas' : '3 en Raya'}.`, timestamp: '', isSystem: true }]
+          }));
+        }}
+        activeGame={activeGame}
+        onCloseGame={() => setActiveGame(null)}
+        gameInvite={gameInvite}
+        onAcceptGame={() => gameInvite && socket?.emit('game:accept', { to: gameInvite.fromId, gameType: gameInvite.gameType })}
+        onDeclineGame={() => setGameInvite(null)}
+        incomingCall={incomingCall}
+        activeCall={activeCall}
+        onStartCall={(withVideo) => {
+          if (!selectedContact) return;
+          setActiveCall({ opponentId: selectedContact.id, opponentName: selectedContact.username, isCaller: true, withVideo });
+        }}
+        onAcceptCall={() => {
+          if (!incomingCall) return;
+          setActiveCall({ opponentId: incomingCall.fromId, opponentName: incomingCall.senderName, isCaller: false, withVideo: incomingCall.withVideo, offer: incomingCall.offer });
+          setIncomingCall(null);
+        }}
+        onDeclineCall={() => {
+          if (incomingCall) socket?.emit('call:end', { to: incomingCall.fromId });
+          setIncomingCall(null);
+        }}
+        onEndCall={() => setActiveCall(null)}
+        onTyping={(isTyping) => selectedContact && socket?.emit('chat:typing', { to: selectedContact.id, isTyping })}
+        typingUser={typingUser}
+        isNudging={isNudging}
+        activeWink={activeWink}
+        toastUser={toastUser}
+      />
+    </div>
+  );
+}
