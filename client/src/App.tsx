@@ -345,15 +345,17 @@ export default function App() {
       });
       socket.emit('chat:typing', { to: selectedContact.id, isTyping: false });
     }
-    const myMsg: ChatMessage = {
+      const myMsg: ChatMessage = {
       fromId: 'me',
       senderName: currentUser.username,
       text: formattedText,
       mediaUrl: payload.mediaUrl,
       mediaType: payload.mediaType,
+      fileName: payload.fileName,
       color: payload.color,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     };
+
     setMessages((p) => ({ ...p, [targetId]: [...(p[targetId] || []), myMsg] }));
   };
 
