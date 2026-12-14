@@ -1,5 +1,8 @@
 ﻿import React, { useState, useEffect, useRef } from 'react';
 import { io, Socket } from 'socket.io-client';
+import { check } from '@tauri-apps/plugin-updater';
+import { relaunch } from '@tauri-apps/plugin-process';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { ChatPanel, type UserSession, type ChatMessage, type GroupRoom } from './components/ChatPanel';
 import { parseMsnEmoticons } from './utils/msnEmoticons';
 import { type MsnStory } from './components/MsnStoriesBar';
@@ -7,6 +10,8 @@ import { KovioLogo, KovioLoadingAstronauts } from './components/KovioLogo';
 import { getOrCreateE2EEKeys, encryptMessageE2EE, decryptMessageE2EE } from './utils/e2eeCrypto';
 import { COUNTRY_DIAL_CODES } from './utils/countryCodes';
 import { User, Lock, Eye, EyeOff, Smartphone } from 'lucide-react';
+
+const APP_VERSION = '0.1.0';
 
 function playSynthMsnNudge() {
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -80,6 +85,7 @@ export default function App() {
   const [activeCall, setActiveCall] = useState<{ opponentId: string; opponentName: string; isCaller: boolean; withVideo: boolean; offer?: RTCSessionDescriptionInit | null } | null>(null);
   const [typingUser, setTypingUser] = useState<string | null>(null);
   const [toastUser, setToastUser] = useState<UserSession | null>(null);
+  const [androidUpdate, setAndroidUpdate] = useState<{ version: string; url: string } | null>(null);
 
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
@@ -97,6 +103,47 @@ export default function App() {
   const e2eeKeysRef = useRef<{ privateKey: CryptoKey; publicKeyJwk: string } | null>(null);
   const peerKeysRef = useRef<Record<string, string>>({});
 
+  useEffect(() => {
+    const verificarActualizacion = async () => {
+      const esAndroid = /Android/i.test(navigator.userAgent);
+
+      if (esAndroid) {
+        try {
+          const apiUrl = 'https://github.com' + '/repos/ramonjonatanvega/mensajeria/releases/latest';
+          const res = await fetch(apiUrl);
+          if (!res.ok) return;
+
+          const release = await res.json();
+          const ultimaVersion = (release.tag_name || '').replace(/^v/, '');
+
+          if (ultimaVersion && ultimaVersion !== APP_VERSION) {
+            const apkAsset = release.assets?.find((a: { name: string }) => a.name.endsWith('.apk'));
+            if (apkAsset) {
+              setAndroidUpdate({
+                version: ultimaVersion,
+                url: apkAsset.browser_download_url
+              });
+            }
+          }
+        } catch (e) {
+          console.log('Error comprobando actualización en Android:', e);
+        }
+        return;
+      }
+
+      try {
+        const update = await check();
+        if (update) {
+          await update.downloadAndInstall();
+          await relaunch();
+        }
+      } catch (e) {
+        console.log('Sin actualizaciones en escritorio:', e);
+      }
+    };
+
+    verificarActualizacion();
+  }, []);
   useEffect(() => {
     const serverUrl = import.meta.env.VITE_SERVER_URL || 'http://localhost:3001';
     const newSocket = io(serverUrl);
@@ -262,7 +309,6 @@ export default function App() {
 
     return () => { newSocket.disconnect(); };
   }, []);
-
   const handleSelectContact = (contact: UserSession | null, activeSock: Socket | null = socket) => {
     setSelectedContact(contact);
     if (contact && activeSock) {
@@ -345,7 +391,7 @@ export default function App() {
       });
       socket.emit('chat:typing', { to: selectedContact.id, isTyping: false });
     }
-      const myMsg: ChatMessage = {
+    const myMsg: ChatMessage = {
       fromId: 'me',
       senderName: currentUser.username,
       text: formattedText,
@@ -376,7 +422,6 @@ export default function App() {
     setTimeout(() => setActiveWink(null), 2600);
     setMessages((p) => ({ ...p, [selectedContact.id]: [...(p[selectedContact.id] || []), { fromId: 'me', senderName: currentUser.username, text: `${winkEmoji} Enviaste un guiño: ${winkName}`, timestamp: '', isSystem: true }] }));
   };
-
   if (!currentUser) {
     const isConnected = status !== 'offline';
 
@@ -437,7 +482,6 @@ export default function App() {
           ) : (
             <div className="relative z-10 w-full flex flex-col items-center">
               <KovioLogo isConnected={isConnected} />
-
               <div className="mt-3 text-center relative">
                 <h1 className="text-[44px] leading-none font-black tracking-tight bg-gradient-to-r from-[#0284c7] via-[#0ea5e9] to-[#22c55e] bg-clip-text text-transparent drop-shadow-[0_2px_3px_rgba(14,165,233,0.18)]">
                   Kovio<sup className="text-2xl text-[#22c55e] font-black ml-0.5">+</sup>
@@ -554,7 +598,6 @@ export default function App() {
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
-
                 {isRegisterMode && (
                   <div className="px-2.5 py-1.5 rounded-xl bg-sky-50/90 border border-sky-200/80 text-[10px] space-y-0.5">
                     <p className="font-bold text-sky-900">Requisitos de contraseña segura:</p>
@@ -665,6 +708,38 @@ export default function App() {
             </div>
           )}
         </form>
+
+        {androidUpdate && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
+            <div className="w-full max-w-xs bg-white/95 border-2 border-white rounded-3xl p-5 shadow-2xl text-center space-y-3">
+              <div className="w-12 h-12 mx-auto rounded-full bg-sky-100 flex items-center justify-center text-2xl">
+                🚀
+              </div>
+              <h3 className="text-base font-black text-slate-800">
+                ¡Nueva versión {androidUpdate.version}!
+              </h3>
+              <p className="text-xs text-slate-600">
+                Hay mejoras disponibles para Kovio+. Descarga el nuevo APK para actualizar al instante.
+              </p>
+              <div className="flex gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setAndroidUpdate(null)}
+                  className="flex-1 py-2 rounded-full text-xs font-bold text-slate-500 bg-slate-100 hover:bg-slate-200 cursor-pointer"
+                >
+                  Más tarde
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openUrl(androidUpdate.url)}
+                  className="flex-1 py-2 rounded-full text-xs font-bold text-white bg-gradient-to-r from-[#0284c7] to-[#22c55e] shadow-md cursor-pointer"
+                >
+                  Actualizar ahora
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -831,6 +906,38 @@ export default function App() {
         activeWink={activeWink}
         toastUser={toastUser}
       />
+
+      {androidUpdate && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
+          <div className="w-full max-w-xs bg-white/95 border-2 border-white rounded-3xl p-5 shadow-2xl text-center space-y-3">
+            <div className="w-12 h-12 mx-auto rounded-full bg-sky-100 flex items-center justify-center text-2xl">
+              🚀
+            </div>
+            <h3 className="text-base font-black text-slate-800">
+              ¡Nueva versión {androidUpdate.version}!
+            </h3>
+            <p className="text-xs text-slate-600">
+              Hay mejoras disponibles para Kovio+. Descarga el nuevo APK para actualizar al instante.
+            </p>
+            <div className="flex gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setAndroidUpdate(null)}
+                className="flex-1 py-2 rounded-full text-xs font-bold text-slate-500 bg-slate-100 hover:bg-slate-200 cursor-pointer"
+              >
+                Más tarde
+              </button>
+              <button
+                type="button"
+                onClick={() => openUrl(androidUpdate.url)}
+                className="flex-1 py-2 rounded-full text-xs font-bold text-white bg-gradient-to-r from-[#0284c7] to-[#22c55e] shadow-md cursor-pointer"
+              >
+                Actualizar ahora
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
