@@ -69,12 +69,16 @@ body {
   box-sizing: border-box;
 }
 
-/* Ajuste específico en móvil para que la caja de escribir no quede debajo de los botones de Android */
+/* Ajuste específico en móvil para barra superior de estado, teclado y botones de Android */
 @media (max-width: 768px) {
   .kovio-chat-wrapper {
-    height: 100% !important;
+    height: 100dvh !important;
+    max-height: 100dvh !important;
     min-height: 0 !important;
+    padding-top: max(env(safe-area-inset-top, 0px), 28px) !important;
     padding-bottom: max(env(safe-area-inset-bottom, 0px), 16px) !important;
+    padding-left: 4px !important;
+    padding-right: 4px !important;
   }
 }
 
@@ -116,7 +120,6 @@ body {
 }
 
 /* Renderizado de emojis nítidos a color estilo WhatsApp */
-/* Texto normal con emojis bien legibles */
 .msn-message-text {
   font-family: 'Segoe UI', 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', sans-serif;
   font-size: 16px;
@@ -124,7 +127,6 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* Emojis gigantes cuando el mensaje es solo emoticonos (como en WhatsApp) */
 .msn-emoji-only {
   font-family: 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', sans-serif;
   font-size: 36px;

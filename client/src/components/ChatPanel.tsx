@@ -114,7 +114,6 @@ function KovioBotAvatar({ name, className }: { name: string; className: string }
     </div>
   );
 }
-
 export function ChatPanel(props: ChatPanelProps) {
   const { socket, currentUser, otherUsers, stories, onCreateStory, selectedContact, setSelectedContact, groups, selectedGroup, setSelectedGroup, onCreateGroup, onDeleteGroup, messages, inputText, setInputText, onUpdateProfile, onSendMessage, onSendNudge, onSendWink, onInviteGame, activeGame, onCloseGame, gameInvite, onAcceptGame, onDeclineGame, incomingCall, activeCall, onStartCall, onAcceptCall, onDeclineCall, onEndCall, onTyping, typingUser, isNudging, activeWink, toastUser } = props;
   const [showDrawing, setShowDrawing] = useState(false);
@@ -154,8 +153,8 @@ export function ChatPanel(props: ChatPanelProps) {
   const filteredUsers = otherUsers.filter((u) => u.username.toLowerCase().includes(searchQuery.toLowerCase()));
 
   return (
-    <div className={`w-full h-full min-h-0 flex-1 flex flex-col md:flex-row p-1.5 md:p-3 gap-2 md:gap-3 max-w-6xl mx-auto overflow-hidden ${isNudging ? 'animate-nudge' : ''}`}>
-      <div className={`${activeTargetId ? 'hidden md:flex' : 'flex flex-1 min-h-0 md:flex-none'} w-full md:w-80 bg-white/95 backdrop-blur-md rounded-xl shadow-2xl border-2 border-white/80 flex-col overflow-hidden`}>
+    <div className={`w-full h-full min-h-0 flex-1 flex flex-col md:flex-row p-1 md:p-3 gap-2 md:gap-3 max-w-6xl mx-auto overflow-hidden ${isNudging ? 'animate-nudge' : ''}`}>
+      <div className={`${activeTargetId ? 'hidden md:flex' : 'flex flex-1 h-full min-h-0 md:flex-none'} w-full md:w-80 bg-white/95 backdrop-blur-md rounded-2xl md:rounded-xl shadow-xl border border-white/80 flex-col overflow-hidden`}>
         <div className={`${sceneTheme} p-3 text-white border-b border-sky-700/40 transition-colors duration-300 shrink-0`}>
           <div className="flex justify-between items-center mb-2">
             <span className="font-black text-base flex items-center gap-2 drop-shadow tracking-tight">
@@ -228,8 +227,7 @@ export function ChatPanel(props: ChatPanelProps) {
                   <option value="offline">Sin conexión</option>
                 </select>
               </div>
-
-                <input type="text" value={currentUser.subnick} onChange={(e) => onUpdateProfile({ subnick: e.target.value })} placeholder="Mensaje personal..." className="w-full mt-1 text-xs bg-white/20 text-white placeholder-white/75 px-2 py-0.5 rounded focus:bg-white focus:text-gray-800" />
+              <input type="text" value={currentUser.subnick} onChange={(e) => onUpdateProfile({ subnick: e.target.value })} placeholder="Mensaje personal..." className="w-full mt-1 text-xs bg-white/20 text-white placeholder-white/75 px-2 py-0.5 rounded focus:bg-white focus:text-gray-800" />
               <div className="flex items-center gap-1 mt-1 text-[11px] text-white/90">
                 <Music className="w-3 h-3 shrink-0" />
                 <input type="text" value={currentUser.nowPlaying} onChange={(e) => onUpdateProfile({ nowPlaying: e.target.value })} placeholder="Lo que estoy escuchando..." className="w-full bg-transparent border-b border-white/30 focus:outline-none text-white placeholder-white/75" />
@@ -321,7 +319,7 @@ export function ChatPanel(props: ChatPanelProps) {
         </div>
       </div>
 
-      <div className={`${activeTargetId ? 'flex' : 'hidden md:flex'} flex-1 min-h-0 bg-white/95 backdrop-blur-md rounded-xl shadow-2xl border-2 border-white/80 flex-col overflow-hidden relative`}>
+      <div className={`${activeTargetId ? 'flex' : 'hidden md:flex'} flex-1 h-full min-h-0 bg-white/95 backdrop-blur-md rounded-2xl md:rounded-xl shadow-xl border border-white/80 flex-col overflow-hidden relative`}>
         {activeWink && (
           <MsnWinkOverlay
             emoji={activeWink.emoji}
@@ -332,28 +330,28 @@ export function ChatPanel(props: ChatPanelProps) {
 
         {activeTargetId ? (
           <>
-            <div className="p-2.5 bg-gradient-to-b from-sky-100 to-sky-50 border-b border-sky-200 flex items-center justify-between gap-2 shrink-0">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <button type="button" onClick={() => { setSelectedContact(null); setSelectedGroup(null); }} className="md:hidden p-1.5 rounded-lg bg-white border border-sky-200 text-sky-900 cursor-pointer">
+            <div className="p-2 md:p-2.5 bg-gradient-to-b from-sky-100 to-sky-50 border-b border-sky-200 flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <button type="button" onClick={() => { setSelectedContact(null); setSelectedGroup(null); }} className="md:hidden p-1.5 rounded-lg bg-white border border-sky-200 text-sky-900 shrink-0 cursor-pointer">
                   <ArrowLeft className="w-4 h-4" />
                 </button>
                 {selectedGroup ? (
                   <>
-                    <div className="p-2 rounded-lg bg-gradient-to-br from-sky-500 to-emerald-500 text-white shadow"><MessageSquare className="w-6 h-6" /></div>
-                    <div>
-                      <h2 className="font-bold text-gray-800 text-sm">{selectedGroup.name}</h2>
-                      <p className="text-xs text-sky-700">Participantes: {selectedGroup.members.join(', ')}</p>
+                    <div className="p-2 rounded-lg bg-gradient-to-br from-sky-500 to-emerald-500 text-white shadow shrink-0"><MessageSquare className="w-5 h-5 md:w-6 md:h-6" /></div>
+                    <div className="min-w-0">
+                      <h2 className="font-bold text-gray-800 text-sm truncate">{selectedGroup.name}</h2>
+                      <p className="text-xs text-sky-700 truncate">Participantes: {selectedGroup.members.join(', ')}</p>
                     </div>
                   </>
                 ) : selectedContact && (
                   <>
-                    <div className={`p-0.5 rounded-lg border-2 msn-avatar-frame ${STATUS_COLORS[selectedContact.status]}`}>{renderAvatar(selectedContact, 'w-11 h-11')}</div>
-                    <div>
+                    <div className={`p-0.5 rounded-lg border-2 msn-avatar-frame shrink-0 ${STATUS_COLORS[selectedContact.status]}`}>{renderAvatar(selectedContact, 'w-9 h-9 md:w-11 md:h-11')}</div>
+                    <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
                         <MsnStatusGem status={selectedContact.status} />
-                        <h2 className="font-bold text-gray-800 text-sm">{selectedContact.username}</h2>
+                        <h2 className="font-bold text-gray-800 text-sm truncate">{selectedContact.username}</h2>
                       </div>
-                      <p className="text-xs text-gray-500">{selectedContact.nowPlaying ? `🎵 ${selectedContact.nowPlaying}` : selectedContact.subnick}</p>
+                      <p className="text-xs text-gray-500 truncate">{selectedContact.nowPlaying ? `🎵 ${selectedContact.nowPlaying}` : selectedContact.subnick}</p>
                     </div>
                   </>
                 )}
@@ -368,18 +366,18 @@ export function ChatPanel(props: ChatPanelProps) {
                     }
                   }}
                   title="Eliminar sala grupal"
-                  className="px-2.5 py-1 rounded-full bg-white hover:bg-red-50 text-red-600 border border-red-200 text-xs font-bold flex items-center gap-1 shadow-2xs cursor-pointer transition"
+                  className="px-2.5 py-1 rounded-full bg-white hover:bg-red-50 text-red-600 border border-red-200 text-xs font-bold flex items-center gap-1 shadow-2xs shrink-0 cursor-pointer transition"
                 >
                   <X className="w-3.5 h-3.5" /> <span className="hidden sm:inline">Eliminar sala</span>
                 </button>
               )}
 
               {selectedContact && (
-                <div className="flex items-center gap-1.5">
-                  <button type="button" onClick={() => onStartCall(false)} title="Llamar" className="msn-btn-glossy px-2.5 py-1 rounded text-xs font-bold text-sky-950 flex items-center gap-1 cursor-pointer">
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button type="button" onClick={() => onStartCall(false)} title="Llamar" className="msn-btn-glossy px-2.5 py-1.5 rounded text-xs font-bold text-sky-950 flex items-center gap-1 cursor-pointer">
                     <Phone className="w-3.5 h-3.5 text-emerald-600" /> <span className="hidden sm:inline">Llamar</span>
                   </button>
-                  <button type="button" onClick={() => onStartCall(true)} title="Videollamada" className="msn-btn-glossy px-2.5 py-1 rounded text-xs font-bold text-sky-950 flex items-center gap-1 cursor-pointer">
+                  <button type="button" onClick={() => onStartCall(true)} title="Videollamada" className="msn-btn-glossy px-2.5 py-1.5 rounded text-xs font-bold text-sky-950 flex items-center gap-1 cursor-pointer">
                     <Video className="w-3.5 h-3.5 text-sky-600" /> <span className="hidden sm:inline">Vídeo</span>
                   </button>
                 </div>
@@ -434,7 +432,7 @@ export function ChatPanel(props: ChatPanelProps) {
             )}
 
             <div className="flex-1 min-h-0 flex overflow-hidden bg-white">
-              <div className="flex-1 min-h-0 p-4 overflow-y-auto space-y-3">
+              <div className="flex-1 min-h-0 p-3 md:p-4 overflow-y-auto space-y-3">
                 {selectedContact && (
                   <div className="mx-auto max-w-md my-1 px-3.5 py-2 rounded-2xl bg-gradient-to-r from-[#fef9c3]/90 via-[#e0f2fe]/90 to-[#dcfce7]/90 border border-sky-200/80 shadow-xs text-center backdrop-blur-xs">
                     <p className="text-[11px] leading-snug text-slate-700 font-medium">
@@ -500,7 +498,7 @@ export function ChatPanel(props: ChatPanelProps) {
               <HandwritingPad onClose={() => setShowDrawing(false)} onSendDrawing={(dataUrl) => onSendMessage({ mediaUrl: dataUrl, mediaType: 'drawing' })} />
             )}
 
-            <div className="shrink-0">
+            <div className="shrink-0 overflow-x-auto border-t border-sky-100 bg-sky-50/60">
               <MsnToolbar
                 onSendNudge={onSendNudge}
                 onSelectEmoticon={(emoji) => setInputText((p) => p + emoji)}
@@ -514,10 +512,10 @@ export function ChatPanel(props: ChatPanelProps) {
               />
             </div>
 
-            <form onSubmit={(e) => { e.preventDefault(); if (inputText.trim()) { onSendMessage({ text: inputText, color: textColor }); setInputText(''); } }} className="p-2.5 pb-4 md:pb-3 bg-white border-t border-sky-200 flex gap-2 shrink-0">
-              <input type="text" value={inputText} onChange={(e) => { setInputText(e.target.value); if (selectedContact) onTyping(e.target.value.length > 0); }} style={{ color: textColor }} placeholder="Escribe un mensaje..." className="flex-1 min-w-0 px-3 py-2 text-sm border border-sky-300 rounded-lg focus:outline-none" />
-              <button type="submit" className="px-3.5 py-2 msn-btn-glossy text-sky-950 font-bold text-sm rounded-lg flex items-center gap-1 shrink-0 cursor-pointer">
-                <Send className="w-4 h-4" /> Enviar
+            <form onSubmit={(e) => { e.preventDefault(); if (inputText.trim()) { onSendMessage({ text: inputText, color: textColor }); setInputText(''); } }} className="p-2 md:p-3 bg-white border-t border-sky-200 flex items-center gap-1.5 md:gap-2 shrink-0">
+              <input type="text" value={inputText} onChange={(e) => { setInputText(e.target.value); if (selectedContact) onTyping(e.target.value.length > 0); }} style={{ color: textColor }} placeholder="Escribe un mensaje..." className="flex-1 min-w-0 px-3 py-2 text-sm border border-sky-300 rounded-full md:rounded-lg focus:outline-none focus:border-sky-500" />
+              <button type="submit" className="px-3.5 py-2 msn-btn-glossy text-sky-950 font-bold text-sm rounded-full md:rounded-lg flex items-center gap-1 shrink-0 cursor-pointer">
+                <Send className="w-4 h-4" /> <span>Enviar</span>
               </button>
             </form>
           </>

@@ -92,7 +92,7 @@ export default function App() {
   const [dialCode, setDialCode] = useState('+34');
   const [password, setPassword] = useState('');
   const [smsCode, setSmsCode] = useState('');
-  const [smsSentInfo, setSmsSentInfo] = useState<{ phone: string; demoCode?: string } | null>(null);
+  const [codeSentInfo, setCodeSentInfo] = useState<{ target: string; channel: 'email' | 'sms' } | null>(null);
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [isRegisterMode, setIsRegisterMode] = useState(false);
@@ -182,14 +182,14 @@ export default function App() {
       setIsLoggingIn(false);
     });
 
-    newSocket.on('auth:sms_sent', (info: { phone: string; demoCode?: string }) => {
+    newSocket.on('auth:code_sent', (info: { target: string; channel: 'email' | 'sms' }) => {
       setLoginError(null);
-      setSmsSentInfo(info);
+      setCodeSentInfo(info);
     });
 
     newSocket.on('user:login_success', (user: UserSession & { sessionToken?: string }) => {
       setLoginError(null);
-      setSmsSentInfo(null);
+      setCodeSentInfo(null);
       setIsLoggingIn(true);
 
       if (user.sessionToken) {
@@ -325,10 +325,10 @@ export default function App() {
     return digits.startsWith('+') ? digits : `${dialCode}${digits}`;
   };
 
-  const handleSendSmsCode = () => {
-    if (!socket || !isPhoneInput) return;
+  const handleSendVerificationCode = () => {
+    if (!socket || !email.trim()) return;
     setLoginError(null);
-    socket.emit('auth:send_sms_code', { phone: getFullPhoneOrEmail() });
+    socket.emit('auth:send_verification_code', { target: getFullPhoneOrEmail() });
   };
 
   const handleLogin = (e: React.FormEvent) => {
@@ -336,8 +336,13 @@ export default function App() {
     if (!socket) return;
 
     const cleanNick = username.trim() || (email.includes('@') ? email.split('@')[0] : 'Usuario');
-    const finalIdentifier = getFullPhoneOrEmail() || `${cleanNick.toLowerCase()}@hotmail.com`;
+    const finalIdentifier = getFullPhoneOrEmail();
     const finalPassword = password.trim();
+
+    if (!finalIdentifier) {
+      setLoginError('Introduce tu correo electrónico o número de teléfono.');
+      return;
+    }
 
     if (isRegisterMode) {
       const strongRegex = /^(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,}$/;
@@ -345,8 +350,8 @@ export default function App() {
         setLoginError('La contraseña debe tener mínimo 8 caracteres, una mayúscula, un número y un símbolo.');
         return;
       }
-      if (isPhoneInput && smsCode.trim().length !== 6) {
-        setLoginError('Pulsa "Enviar SMS" e introduce el código de 6 dígitos recibido.');
+      if (smsCode.trim().length !== 6) {
+        setLoginError('Pulsa "Enviar código" e introduce el código de seguridad de 6 dígitos recibido.');
         return;
       }
     }
@@ -494,13 +499,12 @@ export default function App() {
                 </div>
               )}
 
-              {smsSentInfo && (
+              {codeSentInfo && (
                 <div className="w-full mt-3 text-[11px] text-sky-900 bg-sky-50 border border-sky-300 rounded-xl px-3 py-2 font-medium text-center">
-                  📱 Código SMS enviado a <b>{smsSentInfo.phone}</b>.
-                  {smsSentInfo.demoCode && (
-                    <span className="block mt-0.5 text-emerald-700 font-bold">
-                      (Modo prueba local: tu código es {smsSentInfo.demoCode})
-                    </span>
+                  {codeSentInfo.channel === 'email' ? (
+                    <>📧 Código de seguridad enviado al correo <b>{codeSentInfo.target}</b>. Revisa tu bandeja de entrada o spam.</>
+                  ) : (
+                    <>📱 Código SMS enviado al teléfono <b>{codeSentInfo.target}</b>.</>
                   )}
                 </div>
               )}
@@ -540,29 +544,29 @@ export default function App() {
                   <input
                     type="text"
                     required
-                    placeholder="Usuario, correo o teléfono"
+                    placeholder="Correo o teléfono"
                     value={email}
                     onChange={(e) => {
                       setEmail(e.target.value);
-                      setSmsSentInfo(null);
+                      setCodeSentInfo(null);
                       if (!isRegisterMode && e.target.value.includes('@')) {
                         setUsername(e.target.value.split('@')[0]);
                       }
                     }}
                     className="w-full px-2.5 py-2.5 text-xs font-medium text-slate-700 bg-transparent focus:outline-none min-w-0"
                   />
-                  {isRegisterMode && isPhoneInput && (
+                  {isRegisterMode && (
                     <button
                       type="button"
-                      onClick={handleSendSmsCode}
+                      onClick={handleSendVerificationCode}
                       className="shrink-0 px-2.5 py-1.5 rounded-lg bg-sky-100 hover:bg-sky-200 text-[#0369a1] font-bold text-[10px] cursor-pointer transition"
                     >
-                      Enviar SMS
+                      Enviar código
                     </button>
                   )}
                 </div>
 
-                {isRegisterMode && isPhoneInput && (
+                {isRegisterMode && (
                   <div className="relative flex items-center bg-white border border-emerald-300 rounded-xl shadow-[inset_0_1px_2px_rgba(34,197,94,0.08)] focus-within:border-emerald-500 px-3.5 py-2">
                     <Smartphone className="w-4 h-4 text-emerald-500 mr-2.5 shrink-0" />
                     <input
@@ -570,7 +574,7 @@ export default function App() {
                       inputMode="numeric"
                       maxLength={6}
                       required
-                      placeholder="Código SMS de 6 dígitos"
+                      placeholder="Código de seguridad (6 dígitos)"
                       value={smsCode}
                       onChange={(e) => setSmsCode(e.target.value.replace(/\D/g, ''))}
                       className="w-full text-xs font-bold tracking-[0.25em] text-slate-700 bg-transparent focus:outline-none"
@@ -685,7 +689,7 @@ export default function App() {
                     onClick={() => {
                       setIsRegisterMode((prev) => !prev);
                       setLoginError(null);
-                      setSmsSentInfo(null);
+                      setCodeSentInfo(null);
                     }}
                     className="font-bold text-[#0369a1] hover:underline cursor-pointer"
                   >
@@ -746,7 +750,7 @@ export default function App() {
   const visibleUsers = users.filter((u) => u.id !== socket?.id && u.status !== 'offline');
 
   return (
-<div className="kovio-chat-wrapper h-dvh flex flex-col relative overflow-hidden bg-gradient-to-br from-[#bce6ff] via-[#dff3ff] to-[#a9defc]">
+    <div className="kovio-chat-wrapper h-dvh flex flex-col relative overflow-hidden bg-gradient-to-br from-[#bce6ff] via-[#dff3ff] to-[#a9defc]">
       <style>{`
         @keyframes kovioFloatBubble {
           0%, 100% { transform: translateY(0px) scale(1); }

@@ -3,15 +3,96 @@ import http from 'http';
 import crypto from 'crypto';
 import { Server } from 'socket.io';
 import cors from 'cors';
+import nodemailer from 'nodemailer';
 import { loginOrRegisterUser, updateUserInDb, saveMessageToDb, getConversationHistory, createStoryInDb, getActiveStories, db, type DbUser } from './db';
 import fs from 'fs';
 import path from 'path';
 import multer from 'multer';
 
-
-
 const app = express();
 app.use(cors({ origin: process.env.CLIENT_URL || '*' }));
+
+// Transportador real de Gmail para códigos de seguridad
+const mailTransporter = process.env.GMAIL_USER && process.env.GMAIL_APP_PASSWORD
+  ? nodemailer.createTransport({
+      service: 'gmail',
+      auth: {
+        user: process.env.GMAIL_USER,
+        pass: process.env.GMAIL_APP_PASSWORD
+      }
+    })
+  : null;
+
+async function sendRealVerificationEmail(toEmail: string, code: string) {
+  if (!mailTransporter) {
+    throw new Error('El servidor no tiene configurado GMAIL_USER o GMAIL_APP_PASSWORD en Railway.');
+  }
+  await mailTransporter.sendMail({
+    from: `"Kovio+ Messenger" <${process.env.GMAIL_USER}>`,
+    to: toEmail,
+    subject: `${code} es tu código de seguridad de Kovio+`,
+    text: `Tu código de verificación de Kovio+ Messenger es: ${code}\n\nEste código caduca en 10 minutos.`,
+    html: `
+      <div style="font-family: Arial, sans-serif; max-width: 420px; margin: auto; padding: 24px; border-radius: 16px; border: 1px solid #bae6fd; background: #f0f9ff;">
+        <h2 style="color: #0284c7; margin-top: 0;">Kovio+ Messenger</h2>
+        <p style="color: #334155; font-size: 14px;">Usa este código de seguridad para completar tu registro:</p>
+        <div style="font-size: 32px; font-weight: bold; letter-spacing: 6px; color: #0f172a; background: #ffffff; padding: 14px; border-radius: 12px; text-align: center; border: 1px solid #7dd3fc;">
+          ${code}
+        </div>
+        <p style="color: #64748b; font-size: 12px; margin-top: 16px;">Caduca en 10 minutos. Si no solicitaste este código, ignora este mensaje.</p>
+      </div>
+    `
+  });
+}
+
+async function sendRealVerificationSms(toPhone: string, code: string) {
+  const messageText = `Tu codigo de seguridad de Kovio+ Messenger es: ${code}`;
+
+  // Opción 1: Twilio
+  if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_PHONE_NUMBER) {
+    const auth = Buffer.from(`${process.env.TWILIO_ACCOUNT_SID}:${process.env.TWILIO_AUTH_TOKEN}`).toString('base64');
+    const body = new URLSearchParams({
+      To: toPhone,
+      From: process.env.TWILIO_PHONE_NUMBER,
+      Body: messageText
+    });
+    const res = await fetch(`https://twilio.com{process.env.TWILIO_ACCOUNT_SID}/Messages.json`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${auth}`,
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body: body.toString()
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Error Twilio SMS: ${errText}`);
+    }
+    return;
+  }
+
+  // Opción 2: Vonage (Nexmo)
+  if (process.env.VONAGE_API_KEY && process.env.VONAGE_API_SECRET) {
+    const res = await fetch('https://nexmo.com', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        api_key: process.env.VONAGE_API_KEY,
+        api_secret: process.env.VONAGE_API_SECRET,
+        to: toPhone.replace(/^\+/, ''),
+        from: process.env.VONAGE_BRAND_NAME || 'KovioPlus',
+        text: messageText
+      })
+    });
+    const data = await res.json() as { messages?: Array<{ status: string; 'error-text'?: string }> };
+    if (data.messages?.[0]?.status !== '0') {
+      throw new Error(`Error Vonage SMS: ${data.messages?.[0]?.['error-text'] || 'No enviado'}`);
+    }
+    return;
+  }
+
+  throw new Error('El servidor no tiene configurado Twilio ni Vonage en Railway para enviar SMS reales.');
+}
 
 // Carpeta persistente para vídeos, audios y archivos pesados (hasta 50 MB)
 const uploadsDir = process.env.DB_PATH
@@ -58,7 +139,6 @@ app.post('/upload', upload.single('file'), (req, res) => {
     size: req.file.size
   });
 });
-
 
 // Ruta de verificación de estado para Railway, Render o balanceadores en la nube
 app.get('/health', (_req, res) => {
@@ -115,11 +195,10 @@ export interface UserSession {
   publicKey?: string;
   sessionToken?: string;
 }
-
 const onlineUsers = new Map<string, UserSession>();
 const messageTimestamps = new Map<string, number[]>();
 const lastNudgeAt = new Map<string, number>();
-const pendingSmsCodes = new Map<string, { code: string; expiresAt: number }>();
+const pendingVerificationCodes = new Map<string, { code: string; expiresAt: number }>();
 
 function isRateLimited(socketId: string): boolean {
   const now = Date.now();
@@ -136,50 +215,37 @@ function normalizePhone(raw: string): string {
   return cleaned.startsWith('+') ? cleaned : `+${cleaned}`;
 }
 
-async function sendSmsViaTwilioOrMock(phone: string, code: string): Promise<boolean> {
-  const sid = process.env.TWILIO_ACCOUNT_SID;
-  const token = process.env.TWILIO_AUTH_TOKEN;
-  const from = process.env.TWILIO_PHONE_NUMBER;
-
-  if (sid && token && from) {
-    const body = new URLSearchParams({
-      To: phone,
-      From: from,
-      Body: `Tu código de verificación de Kovio+ es: ${code}. Caduca en 5 minutos.`
-    });
-    const res = await fetch(`https://twilio.com{sid}/Messages.json`, {
-      method: 'POST',
-      headers: {
-        Authorization: 'Basic ' + Buffer.from(`${sid}:${token}`).toString('base64'),
-        'Content-Type': 'application/x-www-form-urlencoded'
-      },
-      body
-    });
-    if (!res.ok) throw new Error('No se pudo enviar el SMS. Revisa el formato del teléfono (+34...).');
-    return false;
-  }
-
-  console.log(`📱 [SMS PRUEBA Kovio+] Código para ${phone}: ${code}`);
-  return true;
-}
-
 io.on('connection', (socket) => {
-  socket.on('auth:send_sms_code', async (data: { phone: string }) => {
+  // Evento unificado para enviar código real por Email (Gmail) o por SMS (Twilio / Vonage)
+  socket.on('auth:send_verification_code', async (data: { target: string }) => {
     try {
-      const normalized = normalizePhone((data.phone || '').trim());
-      if (!/^\+\d{8,15}$/.test(normalized)) {
-        socket.emit('user:login_error', 'Número de teléfono no válido. Incluye el prefijo (ej. +34612345678).');
+      const raw = (data.target || '').trim().toLowerCase();
+      if (!raw) {
+        socket.emit('user:login_error', 'Escribe primero tu correo electrónico o número de teléfono.');
         return;
       }
 
+      const isPhone = /^\+?\d[\d\s-]{6,18}$/.test(raw);
       const code = String(Math.floor(100000 + Math.random() * 900000));
-      pendingSmsCodes.set(normalized, { code, expiresAt: Date.now() + 5 * 60 * 1000 });
 
-      const isMock = await sendSmsViaTwilioOrMock(normalized, code);
-      socket.emit('auth:sms_sent', {
-        phone: normalized,
-        demoCode: isMock ? code : undefined
-      });
+      if (isPhone) {
+        const normalized = normalizePhone(raw);
+        if (!/^\+\d{8,15}$/.test(normalized)) {
+          socket.emit('user:login_error', 'Número de teléfono no válido. Incluye el prefijo (ej. +34612345678).');
+          return;
+        }
+        await sendRealVerificationSms(normalized, code);
+        pendingVerificationCodes.set(normalized, { code, expiresAt: Date.now() + 10 * 60 * 1000 });
+        socket.emit('auth:code_sent', { target: normalized, channel: 'sms' });
+      } else {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw)) {
+          socket.emit('user:login_error', 'Introduce un correo electrónico válido.');
+          return;
+        }
+        await sendRealVerificationEmail(raw, code);
+        pendingVerificationCodes.set(raw, { code, expiresAt: Date.now() + 10 * 60 * 1000 });
+        socket.emit('auth:code_sent', { target: raw, channel: 'email' });
+      }
     } catch (err) {
       socket.emit('user:login_error', (err as Error).message);
     }
@@ -201,22 +267,30 @@ io.on('connection', (socket) => {
           return;
         }
       } else {
-        const rawInput = (data.email || `${data.username.toLowerCase()}@hotmail.com`).trim().toLowerCase();
+        const rawInput = (data.email || '').trim().toLowerCase();
+        if (!rawInput) {
+          throw new Error('Debes introducir un correo electrónico o un número de teléfono.');
+        }
+
         const isPhone = /^\+?\d[\d\s-]{6,18}$/.test(rawInput);
         const cleanEmail = isPhone ? normalizePhone(rawInput) : rawInput;
         const cleanNick = (data.username || 'Usuario').trim().slice(0, 32);
 
-        if (isPhone && data.isRegister) {
-          const record = pendingSmsCodes.get(cleanEmail);
+        // Bloqueo obligatorio: tanto para Email como para Teléfono exige el código real de 6 dígitos
+        if (data.isRegister) {
+          const record = pendingVerificationCodes.get(cleanEmail);
           if (!record || Date.now() > record.expiresAt) {
-            throw new Error('El código SMS ha caducado o no se ha solicitado. Pulsa "Enviar SMS".');
+            throw new Error(
+              isPhone
+                ? 'El código SMS ha caducado o no se ha solicitado. Pulsa "Enviar código".'
+                : 'El código de seguridad del correo ha caducado o no se ha solicitado. Pulsa "Enviar código".'
+            );
           }
           if ((data.smsCode || '').trim() !== record.code) {
-            throw new Error('El código SMS de 6 dígitos es incorrecto.');
+            throw new Error('El código de seguridad de 6 dígitos es incorrecto.');
           }
-          pendingSmsCodes.delete(cleanEmail);
+          pendingVerificationCodes.delete(cleanEmail);
         }
-
         dbUser = await loginOrRegisterUser({
           email: cleanEmail,
           username: cleanNick,
@@ -251,6 +325,7 @@ io.on('connection', (socket) => {
       socket.emit('user:login_error', (err as Error).message);
     }
   });
+
   socket.on('user:update', (data: Partial<UserSession>) => {
     const user = onlineUsers.get(socket.id);
     if (!user) return;
