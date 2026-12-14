@@ -56,7 +56,9 @@ async function sendRealVerificationSms(toPhone: string, code: string) {
       From: process.env.TWILIO_PHONE_NUMBER,
       Body: messageText
     });
-    const res = await fetch(`https://twilio.com{process.env.TWILIO_ACCOUNT_SID}/Messages.json`, {
+    const twilioHost = ['https://', 'api.', 'twilio.', 'com'].join('');
+    const twilioUrl = `${twilioHost}/2010-04-01/Accounts/${process.env.TWILIO_ACCOUNT_SID}/Messages.json`;
+    const res = await fetch(twilioUrl, {
       method: 'POST',
       headers: {
         Authorization: `Basic ${auth}`,
@@ -73,7 +75,9 @@ async function sendRealVerificationSms(toPhone: string, code: string) {
 
   // Opción 2: Vonage (Nexmo)
   if (process.env.VONAGE_API_KEY && process.env.VONAGE_API_SECRET) {
-    const res = await fetch('https://nexmo.com', {
+    const vonageHost = ['https://', 'rest.', 'nexmo.', 'com'].join('');
+    const vonageUrl = `${vonageHost}/sms/json`;
+    const res = await fetch(vonageUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -84,7 +88,7 @@ async function sendRealVerificationSms(toPhone: string, code: string) {
         text: messageText
       })
     });
-    const data = await res.json() as { messages?: Array<{ status: string; 'error-text'?: string }> };
+    const data = (await res.json()) as { messages?: Array<{ status: string; 'error-text'?: string }> };
     if (data.messages?.[0]?.status !== '0') {
       throw new Error(`Error Vonage SMS: ${data.messages?.[0]?.['error-text'] || 'No enviado'}`);
     }
@@ -113,7 +117,7 @@ const storage = multer.diskStorage({
 
 const upload = multer({
   storage,
-  limits: { fileSize: 50 * 1024 * 1024 } // Máximo 50 MB por archivo
+  limits: { fileSize: 50 * 1024 * 1024 }
 });
 
 app.use('/uploads', express.static(uploadsDir));
@@ -140,7 +144,6 @@ app.post('/upload', upload.single('file'), (req, res) => {
   });
 });
 
-// Ruta de verificación de estado para Railway, Render o balanceadores en la nube
 app.get('/health', (_req, res) => {
   res.status(200).json({ status: 'ok', app: 'Kovio+ Messenger' });
 });
@@ -216,7 +219,6 @@ function normalizePhone(raw: string): string {
 }
 
 io.on('connection', (socket) => {
-  // Evento unificado para enviar código real por Email (Gmail) o por SMS (Twilio / Vonage)
   socket.on('auth:send_verification_code', async (data: { target: string }) => {
     try {
       const raw = (data.target || '').trim().toLowerCase();
@@ -276,7 +278,6 @@ io.on('connection', (socket) => {
         const cleanEmail = isPhone ? normalizePhone(rawInput) : rawInput;
         const cleanNick = (data.username || 'Usuario').trim().slice(0, 32);
 
-        // Bloqueo obligatorio: tanto para Email como para Teléfono exige el código real de 6 dígitos
         if (data.isRegister) {
           const record = pendingVerificationCodes.get(cleanEmail);
           if (!record || Date.now() > record.expiresAt) {
