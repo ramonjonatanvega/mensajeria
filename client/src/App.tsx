@@ -11,7 +11,7 @@ import { getOrCreateE2EEKeys, encryptMessageE2EE, decryptMessageE2EE } from './u
 import { COUNTRY_DIAL_CODES } from './utils/countryCodes';
 import { User, Lock, Eye, EyeOff, Smartphone } from 'lucide-react';
 
-const APP_VERSION = '0.1.0';
+const APP_VERSION = '0.1.1';
 
 function playSynthMsnNudge() {
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -746,7 +746,7 @@ export default function App() {
   const visibleUsers = users.filter((u) => u.id !== socket?.id && u.status !== 'offline');
 
   return (
-    <div className="kovio-chat-wrapper min-h-screen relative overflow-hidden bg-gradient-to-br from-[#bce6ff] via-[#dff3ff] to-[#a9defc]">
+<div className="kovio-chat-wrapper h-dvh flex flex-col relative overflow-hidden bg-gradient-to-br from-[#bce6ff] via-[#dff3ff] to-[#a9defc]">
       <style>{`
         @keyframes kovioFloatBubble {
           0%, 100% { transform: translateY(0px) scale(1); }
