@@ -22,7 +22,6 @@ async function sendRealVerificationEmail(toEmail: string, code: string) {
     throw new Error('Faltan variables de Gmail API (GMAIL_USER, GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, GMAIL_REFRESH_TOKEN) en Railway.');
   }
 
-  // 1. Obtener Access Token fresco usando el Refresh Token
   const oauthHost = ['https://', 'oauth2.', 'googleapis.', 'com'].join('');
   const tokenRes = await fetch(`${oauthHost}/token`, {
     method: 'POST',
@@ -40,7 +39,6 @@ async function sendRealVerificationEmail(toEmail: string, code: string) {
     throw new Error(`Error token Gmail: ${tokenData.error_description || 'No autorizado'}`);
   }
 
-  // 2. Construir el correo en formato MIME y codificar en base64url
   const htmlBody = `
     <div style="font-family: Arial, sans-serif; max-width: 420px; margin: auto; padding: 24px; border-radius: 16px; border: 1px solid #bae6fd; background: #f0f9ff;">
       <h2 style="color: #0284c7; margin-top: 0;">Kovio+ Messenger</h2>
@@ -68,7 +66,6 @@ async function sendRealVerificationEmail(toEmail: string, code: string) {
     .replace(/\//g, '_')
     .replace(/=+$/, '');
 
-  // 3. Enviar el correo a través de Gmail REST API (HTTPS puerto 443)
   const gmailHost = ['https://', 'gmail.', 'googleapis.', 'com'].join('');
   const sendRes = await fetch(`${gmailHost}/gmail/v1/users/me/messages/send`, {
     method: 'POST',
@@ -111,6 +108,7 @@ async function sendRealVerificationSms(toPhone: string, code: string) {
     }
     return;
   }
+
   if (process.env.VONAGE_API_KEY && process.env.VONAGE_API_SECRET) {
     const vonageHost = ['https://', 'rest.', 'nexmo.', 'com'].join('');
     const vonageUrl = `${vonageHost}/sms/json`;
@@ -236,6 +234,7 @@ export interface UserSession {
   publicKey?: string;
   sessionToken?: string;
 }
+
 const onlineUsers = new Map<string, UserSession>();
 const messageTimestamps = new Map<string, number[]>();
 const lastNudgeAt = new Map<string, number>();
@@ -345,6 +344,7 @@ io.on('connection', (socket) => {
   socket.on('user:login', async (data: { username: string; email: string; password?: string; sessionToken?: string; smsCode?: string; isRegister?: boolean; isReconnect?: boolean; status: UserSession['status']; avatar?: string; publicKey?: string }) => {
     try {
       let dbUser: DbUser | undefined;
+
       if (data.sessionToken) {
         const verified = verifySessionToken(data.sessionToken);
         if (!verified) {
@@ -467,6 +467,7 @@ io.on('connection', (socket) => {
 
     const safeText = (data.text || '').slice(0, 8000);
     const timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
     if (targetEmail) {
       saveMessageToDb({
         senderEmail: sender.email,
@@ -558,6 +559,7 @@ io.on('connection', (socket) => {
       }
     });
   });
+
   socket.on('group:leave', (data: { roomId: string }) => {
     if (data?.roomId) {
       socket.leave(data.roomId);

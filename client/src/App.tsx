@@ -12,6 +12,7 @@ import { COUNTRY_DIAL_CODES } from './utils/countryCodes';
 import { User, Lock, Eye, EyeOff, Smartphone } from 'lucide-react';
 
 const APP_VERSION = '0.1.2';
+const RAILWAY_URL = ['https://', 'mensajeria-production-da783906', '.up.', 'railway.app'].join('');
 
 function playSynthMsnNudge() {
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -148,7 +149,6 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const RAILWAY_URL = 'https://railway.app';
     const serverUrl = import.meta.env.VITE_SERVER_URL || RAILWAY_URL;
     const newSocket = io(serverUrl, {
       transports: ['websocket', 'polling'],
@@ -221,11 +221,6 @@ export default function App() {
       setCodeSentInfo(info);
     });
 
-    newSocket.on('auth:code_error', (msg: string) => {
-      setIsSendingCode(false);
-      setLoginError(msg);
-    });
-
     newSocket.on('user:login_success', (user: UserSession & { sessionToken?: string; isReconnect?: boolean }) => {
       setLoginError(null);
       setCodeSentInfo(null);
@@ -251,6 +246,7 @@ export default function App() {
         setCurrentUser(user);
         return;
       }
+
       setIsLoggingIn(true);
       if (user.status !== 'offline') playMsnSound('login');
       setTimeout(() => {
@@ -258,9 +254,9 @@ export default function App() {
         setCurrentUser(user);
       }, 3000);
     });
-
     newSocket.on('user:login_error', (msg: string) => {
       setIsLoggingIn(false);
+      setIsSendingCode(false);
       setLoginError(msg);
     });
     newSocket.on('users:update', (u: UserSession[]) => {
@@ -359,6 +355,7 @@ export default function App() {
       playMsnSound('message');
       setMessages((p) => ({ ...p, [msg.roomId]: [...(p[msg.roomId] || []), msg] }));
     });
+
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       newSocket.disconnect();
@@ -381,23 +378,41 @@ export default function App() {
     return digits.startsWith('+') ? digits : `${dialCode}${digits}`;
   };
 
-  const handleSendVerificationCode = () => {
+  const handleSendVerificationCode = async () => {
     if (!email.trim()) {
       setLoginError('Escribe primero tu correo electrónico o teléfono.');
-      return;
-    }
-    if (!socket || !socket.connected) {
-      setLoginError('Conectando con el servidor... Espera un segundo y pulsa de nuevo.');
-      socket?.connect();
       return;
     }
     setLoginError(null);
     setCodeSentInfo(null);
     setIsSendingCode(true);
-    socket.emit('auth:send_verification_code', { target: getFullPhoneOrEmail() });
-    setTimeout(() => {
+
+    const targetValue = getFullPhoneOrEmail();
+
+    if (socket && socket.connected) {
+      socket.emit('auth:send_verification_code', { target: targetValue });
+      setTimeout(() => setIsSendingCode(false), 8000);
+      return;
+    }
+
+    try {
+      const serverUrl = import.meta.env.VITE_SERVER_URL || RAILWAY_URL;
+      const res = await fetch(`${serverUrl}/api/send-code`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: targetValue })
+      });
+      const data = await res.json();
       setIsSendingCode(false);
-    }, 8000);
+      if (!res.ok || !data.ok) {
+        setLoginError(data.error || 'No se pudo enviar el código de verificación.');
+      } else {
+        setCodeSentInfo({ target: data.target, channel: data.channel });
+      }
+    } catch {
+      setIsSendingCode(false);
+      setLoginError('No se pudo conectar con el servidor de Kovio+.');
+    }
   };
 
   const handleLogin = (e: React.FormEvent) => {
@@ -496,7 +511,6 @@ export default function App() {
     setTimeout(() => setActiveWink(null), 2600);
     setMessages((p) => ({ ...p, [selectedContact.id]: [...(p[selectedContact.id] || []), { fromId: 'me', senderName: currentUser.username, text: `${winkEmoji} Enviaste un guiño: ${winkName}`, timestamp: '', isSystem: true }] }));
   };
-
   if (!currentUser) {
     const isConnected = status !== 'offline';
 
@@ -568,6 +582,7 @@ export default function App() {
                   ⚠️ {loginError}
                 </div>
               )}
+
               {codeSentInfo && (
                 <div className="w-full mt-3 text-[11px] text-sky-900 bg-sky-50 border border-sky-300 rounded-xl px-3 py-2 font-medium text-center">
                   {codeSentInfo.channel === 'email' ? (
@@ -651,6 +666,7 @@ export default function App() {
                     />
                   </div>
                 )}
+
                 <div className="relative flex items-center bg-white border border-[#bae6fd] rounded-xl shadow-[inset_0_1px_2px_rgba(2,132,199,0.06)] focus-within:border-[#38bdf8] px-3.5 py-1.5">
                   <Lock className="w-4 h-4 text-[#7dd3fc] mr-2.5 shrink-0" />
                   <div className="flex-1 flex flex-col">
@@ -672,6 +688,7 @@ export default function App() {
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
+
                 {isRegisterMode && (
                   <div className="px-2.5 py-1.5 rounded-xl bg-sky-50/90 border border-sky-200/80 text-[10px] space-y-0.5">
                     <p className="font-bold text-sky-900">Requisitos de contraseña segura:</p>
@@ -691,6 +708,7 @@ export default function App() {
                     </div>
                   </div>
                 )}
+
                 <div className="flex items-center justify-between bg-white border border-[#bae6fd] rounded-xl px-3.5 py-2 text-xs shadow-[inset_0_1px_2px_rgba(2,132,199,0.06)]">
                   <span className="text-slate-500 font-medium flex items-center gap-2">
                     <span
@@ -816,6 +834,7 @@ export default function App() {
       </div>
     );
   }
+
   const visibleUsers = users.filter((u) => u.email !== currentUser.email && u.id !== socket?.id);
 
   return (
@@ -913,6 +932,7 @@ export default function App() {
           fill="rgba(255, 255, 255, 0.45)"
         />
       </svg>
+
       <ChatPanel
         socket={socket}
         currentUser={currentUser}
