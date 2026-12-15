@@ -52,31 +52,46 @@
   animation: wink-float-up 2s ease-out infinite;
 }
 
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
 html, body, #root {
   height: 100dvh;
   max-height: 100dvh;
+  width: 100%;
+  max-width: 100vw;
   margin: 0;
   padding: 0;
   overflow: hidden;
+  overscroll-behavior: none;
 }
 
 body {
   font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
   background: radial-gradient(circle at top center, #d9f0ff 0%, #8ecae6 45%, #219ebc 100%);
   user-select: none;
-  padding-top: env(safe-area-inset-top, 0px);
-  padding-bottom: env(safe-area-inset-bottom, 0px);
-  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
 }
 
-/* Ajuste específico en móvil para barra superior de estado, teclado y botones de Android */
+/* Protección global de áreas seguras para cualquier pantalla móvil (notch, barra estado y barra navegación) */
 @media (max-width: 768px) {
+  #root {
+    padding-top: max(env(safe-area-inset-top, 0px), 42px);
+    padding-bottom: max(env(safe-area-inset-bottom, 0px), 12px);
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+    display: flex;
+    flex-direction: column;
+  }
+
   .kovio-chat-wrapper {
-    height: 100dvh !important;
-    max-height: 100dvh !important;
+    height: 100% !important;
+    max-height: 100% !important;
     min-height: 0 !important;
-    padding-top: max(env(safe-area-inset-top, 0px), 28px) !important;
-    padding-bottom: max(env(safe-area-inset-bottom, 0px), 16px) !important;
+    width: 100% !important;
+    padding-top: 4px !important;
+    padding-bottom: 4px !important;
     padding-left: 4px !important;
     padding-right: 4px !important;
   }

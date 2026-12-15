@@ -234,7 +234,6 @@ export function ChatPanel(props: ChatPanelProps) {
               </div>
             </div>
           </div>
-
           <div className="mt-2.5 pt-1.5 border-t border-white/25 flex items-center gap-2">
             <button type="button" onClick={() => alert(`Bandeja de correo de ${currentUser.email}: 0 mensajes sin leer.`)} title="Correo Kovio+" className="p-1 hover:bg-white/20 rounded cursor-pointer"><Mail className="w-4 h-4" /></button>
             <button type="button" onClick={() => setShowGroupModal(true)} title="Crear Chat Grupal" className="p-1 hover:bg-white/20 rounded cursor-pointer"><UserPlus className="w-4 h-4" /></button>
@@ -318,7 +317,6 @@ export function ChatPanel(props: ChatPanelProps) {
           </div>
         </div>
       </div>
-
       <div className={`${activeTargetId ? 'flex' : 'hidden md:flex'} flex-1 h-full min-h-0 bg-white/95 backdrop-blur-md rounded-2xl md:rounded-xl shadow-xl border border-white/80 flex-col overflow-hidden relative`}>
         {activeWink && (
           <MsnWinkOverlay
@@ -419,7 +417,6 @@ export function ChatPanel(props: ChatPanelProps) {
                 </div>
               </div>
             )}
-
             {selectedContact && activeGame && activeGame.opponentId === selectedContact.id && (
               <MsnGamesPanel
                 socket={socket}
@@ -501,7 +498,10 @@ export function ChatPanel(props: ChatPanelProps) {
             <div className="shrink-0 overflow-x-auto border-t border-sky-100 bg-sky-50/60">
               <MsnToolbar
                 onSendNudge={onSendNudge}
-                onSelectEmoticon={(emoji) => setInputText((p) => p + emoji)}
+                onSelectEmoticon={(emoji) => {
+                  onSendMessage({ text: emoji, color: textColor });
+                  if (selectedContact) onTyping(false);
+                }}
                 onSendWink={onSendWink}
                 onInviteGame={onInviteGame}
                 onToggleDrawing={() => setShowDrawing((s) => !s)}
@@ -513,7 +513,28 @@ export function ChatPanel(props: ChatPanelProps) {
             </div>
 
             <form onSubmit={(e) => { e.preventDefault(); if (inputText.trim()) { onSendMessage({ text: inputText, color: textColor }); setInputText(''); } }} className="p-2 md:p-3 bg-white border-t border-sky-200 flex items-center gap-1.5 md:gap-2 shrink-0">
-              <input type="text" value={inputText} onChange={(e) => { setInputText(e.target.value); if (selectedContact) onTyping(e.target.value.length > 0); }} style={{ color: textColor }} placeholder="Escribe un mensaje..." className="flex-1 min-w-0 px-3 py-2 text-sm border border-sky-300 rounded-full md:rounded-lg focus:outline-none focus:border-sky-500" />
+              <input
+                type="text"
+                value={inputText}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const trimmed = val.trim();
+                  const isSingleEmoji = /^(\p{Emoji_Presentation}|\p{Extended_Pictographic})(\uFE0F|\u200D(\p{Emoji_Presentation}|\p{Extended_Pictographic}))*$/u.test(trimmed);
+
+                  if (inputText === '' && isSingleEmoji) {
+                    onSendMessage({ text: trimmed, color: textColor });
+                    setInputText('');
+                    if (selectedContact) onTyping(false);
+                    return;
+                  }
+
+                  setInputText(val);
+                  if (selectedContact) onTyping(val.length > 0);
+                }}
+                style={{ color: textColor }}
+                placeholder="Escribe un mensaje..."
+                className="flex-1 min-w-0 px-3 py-2 text-sm border border-sky-300 rounded-full md:rounded-lg focus:outline-none focus:border-sky-500"
+              />
               <button type="submit" className="px-3.5 py-2 msn-btn-glossy text-sky-950 font-bold text-sm rounded-full md:rounded-lg flex items-center gap-1 shrink-0 cursor-pointer">
                 <Send className="w-4 h-4" /> <span>Enviar</span>
               </button>
@@ -551,4 +572,3 @@ export function ChatPanel(props: ChatPanelProps) {
     </div>
   );
 }
-

@@ -1,0 +1,11 @@
+﻿{
+  "version": "0.1.3",
+  "notes": "v0.1.3: Micrófono y cámara funcionales en Android, pantalla responsiva sin superposición con la barra de estado y envío directo de emoticonos.",
+  "pub_date": "2026-12-15T21:15:00Z",
+  "platforms": {
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRc0s0NUpyREUvWU80YTRiWEUvVkNFdkVRaHJ0YnlUQWFGWmdqbTVVblJOOFJnQkJaRmZQb0RnVUUyUG5nQmw1cGdiUXFGRE5XcngvUkpsbmxJQnBSaHczN3YxQjE5UVFzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MjY3NTQwCWZpbGU6TGl2ZSBNZXNzZW5nZXIgUmVib3JuXzAuMS4wX3g2NF9lbi1VUy5tc2kJdmVyc2lvbjowLjEuMAp5TzFIS2ZBdHlQQk9YR0RFUzVMbHVYOGpVN2VVMTdUYVcyMzBESmsreTlPbDNIalZiWXdMZzFVUGlPZWp6cTI4TzJIT2hLRWxLazdzbDNnZHM4N3NCZz09Cg==",
+      "url": "https://github.com"
+    }
+  }
+}

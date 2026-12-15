@@ -515,7 +515,7 @@ export default function App() {
     const isConnected = status !== 'offline';
 
     return (
-      <div className="min-h-screen flex items-center justify-center p-4 relative overflow-hidden bg-gradient-to-b from-[#cdeeff] via-[#e2f5ff] to-[#bfe6fb]">
+      <div className="h-full min-h-0 w-full overflow-y-auto flex items-center justify-center p-4 relative bg-gradient-to-b from-[#cdeeff] via-[#e2f5ff] to-[#bfe6fb]">
         <div className="absolute top-10 left-14 w-32 h-32 rounded-full bg-white/45 border border-white/90 shadow-[inset_0_6px_16px_rgba(255,255,255,0.95),0_8px_20px_rgba(14,165,233,0.1)] pointer-events-none" />
         <div className="absolute top-28 left-44 w-10 h-10 rounded-full bg-sky-200/40 border border-white pointer-events-none" />
         <div className="absolute bottom-12 right-16 w-40 h-40 rounded-full bg-white/45 border border-white/90 shadow-[inset_0_6px_18px_rgba(255,255,255,0.95),0_8px_24px_rgba(14,165,233,0.12)] pointer-events-none" />

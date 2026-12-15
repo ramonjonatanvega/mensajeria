@@ -26,7 +26,12 @@ export function MsnCallPanel({ socket, opponentId, opponentName, isCaller, withV
 
     let pc: RTCPeerConnection;
     try {
-      pc = new RTCPeerConnection();
+      pc = new RTCPeerConnection({
+        iceServers: [
+          { urls: 'stun:google.com' },
+          { urls: 'stun:google.com' }
+        ]
+      });
       pcRef.current = pc;
     } catch {
       setStatusText('WebRTC no disponible en este navegador.');
@@ -43,6 +48,7 @@ export function MsnCallPanel({ socket, opponentId, opponentName, isCaller, withV
       setStatusText(`En llamada con ${opponentName}`);
       if (remoteVideoRef.current && e.streams[0]) {
         remoteVideoRef.current.srcObject = e.streams[0];
+        remoteVideoRef.current.play().catch(() => { /* ignorar autoplay bloqueado */ });
       }
     };
 
@@ -51,14 +57,25 @@ export function MsnCallPanel({ socket, opponentId, opponentName, isCaller, withV
         if (!navigator.mediaDevices?.getUserMedia) {
           throw new Error('Sin acceso a dispositivos multimedia');
         }
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: withVideo });
+        const constraints: MediaStreamConstraints = {
+          audio: true,
+          video: withVideo ? { facingMode: 'user' } : false
+        };
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
         streamRef.current = stream;
         if (localVideoRef.current) localVideoRef.current.srcObject = stream;
         stream.getTracks().forEach((track) => pc.addTrack(track, stream));
       } catch {
-        setStatusText(`Llamando a ${opponentName} (sin cámara/micrófono local)...`);
-        pc.addTransceiver('audio', { direction: 'recvonly' });
-        if (withVideo) pc.addTransceiver('video', { direction: 'recvonly' });
+        try {
+          const audioOnlyStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          streamRef.current = audioOnlyStream;
+          audioOnlyStream.getTracks().forEach((track) => pc.addTrack(track, audioOnlyStream));
+          if (withVideo) pc.addTransceiver('video', { direction: 'recvonly' });
+        } catch {
+          setStatusText(`Llamando a ${opponentName} (sin cámara/micrófono local)...`);
+          pc.addTransceiver('audio', { direction: 'recvonly' });
+          if (withVideo) pc.addTransceiver('video', { direction: 'recvonly' });
+        }
       }
 
       try {
@@ -127,10 +144,10 @@ export function MsnCallPanel({ socket, opponentId, opponentName, isCaller, withV
   };
 
   return (
-    <div className="bg-gradient-to-b from-slate-900 to-sky-950 text-white p-3 border-b border-sky-400 flex flex-col items-center gap-2">
-      <div className="w-full flex items-center justify-between text-xs">
-        <span className="font-semibold text-sky-300 animate-pulse">📞 {statusText}</span>
-        <div className="flex gap-1.5">
+    <div className="bg-gradient-to-b from-slate-900 to-sky-950 text-white p-3 border-b border-sky-400 flex flex-col items-center gap-2 shrink-0">
+      <div className="w-full flex items-center justify-between text-xs gap-2">
+        <span className="font-semibold text-sky-300 animate-pulse truncate">📞 {statusText}</span>
+        <div className="flex gap-1.5 shrink-0">
           <button type="button" onClick={toggleMic} className={`p-1.5 rounded cursor-pointer ${micOn ? 'bg-sky-700 hover:bg-sky-600' : 'bg-red-600'}`}>
             {micOn ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
           </button>
