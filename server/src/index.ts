@@ -9,13 +9,14 @@ import path from 'path';
 import multer from 'multer';
 
 const app = express();
-app.use(cors({ origin: process.env.CLIENT_URL || '*' }));
+app.use(cors({ origin: '*' }));
+app.use(express.json());
 
 async function sendRealVerificationEmail(toEmail: string, code: string) {
-  const user = process.env.GMAIL_USER;
-  const clientId = process.env.GMAIL_CLIENT_ID;
-  const clientSecret = process.env.GMAIL_CLIENT_SECRET;
-  const refreshToken = process.env.GMAIL_REFRESH_TOKEN;
+  const user = process.env.GMAIL_USER?.trim();
+  const clientId = process.env.GMAIL_CLIENT_ID?.trim();
+  const clientSecret = process.env.GMAIL_CLIENT_SECRET?.trim();
+  const refreshToken = process.env.GMAIL_REFRESH_TOKEN?.trim();
 
   if (!user || !clientId || !clientSecret || !refreshToken) {
     throw new Error('Faltan variables de Gmail API (GMAIL_USER, GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, GMAIL_REFRESH_TOKEN) en Railway.');
@@ -110,7 +111,6 @@ async function sendRealVerificationSms(toPhone: string, code: string) {
     }
     return;
   }
-
   if (process.env.VONAGE_API_KEY && process.env.VONAGE_API_SECRET) {
     const vonageHost = ['https://', 'rest.', 'nexmo.', 'com'].join('');
     const vonageUrl = `${vonageHost}/sms/json`;
@@ -186,7 +186,7 @@ app.get('/health', (_req, res) => {
 
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: { origin: process.env.CLIENT_URL || '*' },
+  cors: { origin: '*' },
   maxHttpBufferSize: 5e6,
   pingInterval: 10000,
   pingTimeout: 20000
@@ -295,37 +295,49 @@ function normalizePhone(raw: string): string {
   return cleaned.startsWith('+') ? cleaned : `+${cleaned}`;
 }
 
+async function processVerificationRequest(rawTarget: string): Promise<{ target: string; channel: 'email' | 'sms' }> {
+  const raw = (rawTarget || '').trim().toLowerCase();
+  if (!raw) {
+    throw new Error('Escribe primero tu correo electrónico o número de teléfono.');
+  }
+
+  const isPhone = /^\+?\d[\d\s-]{6,18}$/.test(raw);
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+
+  if (isPhone) {
+    const normalized = normalizePhone(raw);
+    if (!/^\+\d{8,15}$/.test(normalized)) {
+      throw new Error('Número de teléfono no válido. Incluye el prefijo (ej. +34612345678).');
+    }
+    await sendRealVerificationSms(normalized, code);
+    pendingVerificationCodes.set(normalized, { code, expiresAt: Date.now() + 10 * 60 * 1000 });
+    return { target: normalized, channel: 'sms' };
+  } else {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw)) {
+      throw new Error('Introduce un correo electrónico válido.');
+    }
+    await sendRealVerificationEmail(raw, code);
+    pendingVerificationCodes.set(raw, { code, expiresAt: Date.now() + 10 * 60 * 1000 });
+    return { target: raw, channel: 'email' };
+  }
+}
+
+app.post('/api/send-code', async (req, res) => {
+  try {
+    const result = await processVerificationRequest(req.body?.target || '');
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: (err as Error).message });
+  }
+});
+
 io.on('connection', (socket) => {
   socket.on('auth:send_verification_code', async (data: { target: string }) => {
     try {
-      const raw = (data.target || '').trim().toLowerCase();
-      if (!raw) {
-        socket.emit('user:login_error', 'Escribe primero tu correo electrónico o número de teléfono.');
-        return;
-      }
-
-      const isPhone = /^\+?\d[\d\s-]{6,18}$/.test(raw);
-      const code = String(Math.floor(100000 + Math.random() * 900000));
-
-      if (isPhone) {
-        const normalized = normalizePhone(raw);
-        if (!/^\+\d{8,15}$/.test(normalized)) {
-          socket.emit('user:login_error', 'Número de teléfono no válido. Incluye el prefijo (ej. +34612345678).');
-          return;
-        }
-        await sendRealVerificationSms(normalized, code);
-        pendingVerificationCodes.set(normalized, { code, expiresAt: Date.now() + 10 * 60 * 1000 });
-        socket.emit('auth:code_sent', { target: normalized, channel: 'sms' });
-      } else {
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw)) {
-          socket.emit('user:login_error', 'Introduce un correo electrónico válido.');
-          return;
-        }
-        await sendRealVerificationEmail(raw, code);
-        pendingVerificationCodes.set(raw, { code, expiresAt: Date.now() + 10 * 60 * 1000 });
-        socket.emit('auth:code_sent', { target: raw, channel: 'email' });
-      }
+      const result = await processVerificationRequest(data?.target || '');
+      socket.emit('auth:code_sent', result);
     } catch (err) {
+      console.error('Error enviando código de verificación:', (err as Error).message);
       socket.emit('user:login_error', (err as Error).message);
     }
   });
@@ -333,7 +345,6 @@ io.on('connection', (socket) => {
   socket.on('user:login', async (data: { username: string; email: string; password?: string; sessionToken?: string; smsCode?: string; isRegister?: boolean; isReconnect?: boolean; status: UserSession['status']; avatar?: string; publicKey?: string }) => {
     try {
       let dbUser: DbUser | undefined;
-
       if (data.sessionToken) {
         const verified = verifySessionToken(data.sessionToken);
         if (!verified) {
@@ -377,6 +388,7 @@ io.on('connection', (socket) => {
           avatar: data.avatar
         });
       }
+
       for (const [oldId, oldSession] of onlineUsers.entries()) {
         if (oldSession.email === dbUser.email && oldId !== socket.id) {
           onlineUsers.delete(oldId);
@@ -455,7 +467,6 @@ io.on('connection', (socket) => {
 
     const safeText = (data.text || '').slice(0, 8000);
     const timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
     if (targetEmail) {
       saveMessageToDb({
         senderEmail: sender.email,
@@ -547,7 +558,6 @@ io.on('connection', (socket) => {
       }
     });
   });
-
   socket.on('group:leave', (data: { roomId: string }) => {
     if (data?.roomId) {
       socket.leave(data.roomId);
