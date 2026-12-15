@@ -11,7 +11,7 @@ import { getOrCreateE2EEKeys, encryptMessageE2EE, decryptMessageE2EE } from './u
 import { COUNTRY_DIAL_CODES } from './utils/countryCodes';
 import { User, Lock, Eye, EyeOff, Smartphone } from 'lucide-react';
 
-const APP_VERSION = '0.1.1';
+const APP_VERSION = '0.1.2';
 
 function playSynthMsnNudge() {
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -146,40 +146,68 @@ export default function App() {
   }, []);
   useEffect(() => {
     const serverUrl = import.meta.env.VITE_SERVER_URL || 'http://localhost:3001';
-    const newSocket = io(serverUrl);
+    const newSocket = io(serverUrl, {
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 4000
+    });
     setSocket(newSocket);
+
+    const authenticateFromStorage = (isReconnect = false) => {
+      const saved = localStorage.getItem('kovio_session_data');
+      localStorage.removeItem('msn_remembered_user');
+      if (!saved) return;
+
+      try {
+        const parsed = JSON.parse(saved);
+        if (parsed.username) setUsername(parsed.username);
+        if (parsed.email) setEmail(parsed.email);
+        if (parsed.status) setStatus(parsed.status);
+
+        if (parsed.sessionToken) {
+          newSocket.emit('user:login', {
+            username: parsed.username || '',
+            email: parsed.email || '',
+            sessionToken: parsed.sessionToken,
+            status: parsed.status || 'online',
+            publicKey: e2eeKeysRef.current?.publicKeyJwk,
+            isReconnect
+          });
+        }
+      } catch {
+        localStorage.removeItem('kovio_session_data');
+      }
+    };
 
     getOrCreateE2EEKeys().then((keys) => {
       e2eeKeysRef.current = keys;
-
-      const saved = localStorage.getItem('kovio_session_data');
-      localStorage.removeItem('msn_remembered_user');
-
-      if (saved) {
-        try {
-          const parsed = JSON.parse(saved);
-          if (parsed.username) setUsername(parsed.username);
-          if (parsed.email) setEmail(parsed.email);
-          if (parsed.status) setStatus(parsed.status);
-
-          if (parsed.sessionToken) {
-            newSocket.emit('user:login', {
-              username: parsed.username || '',
-              email: parsed.email || '',
-              sessionToken: parsed.sessionToken,
-              status: parsed.status || 'online',
-              publicKey: keys.publicKeyJwk
-            });
-          }
-        } catch {
-          localStorage.removeItem('kovio_session_data');
-        }
+      if (newSocket.connected) {
+        authenticateFromStorage(false);
       }
     });
+
+    newSocket.on('connect', () => {
+      if (e2eeKeysRef.current) {
+        authenticateFromStorage(Boolean(localStorage.getItem('kovio_session_data')));
+      }
+    });
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        if (!newSocket.connected) {
+          newSocket.connect();
+        } else {
+          authenticateFromStorage(true);
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     newSocket.on('auth:token_expired', () => {
       localStorage.removeItem('kovio_session_data');
       setIsLoggingIn(false);
+      setCurrentUser(null);
     });
 
     newSocket.on('auth:code_sent', (info: { target: string; channel: 'email' | 'sms' }) => {
@@ -187,10 +215,9 @@ export default function App() {
       setCodeSentInfo(info);
     });
 
-    newSocket.on('user:login_success', (user: UserSession & { sessionToken?: string }) => {
+    newSocket.on('user:login_success', (user: UserSession & { sessionToken?: string; isReconnect?: boolean }) => {
       setLoginError(null);
       setCodeSentInfo(null);
-      setIsLoggingIn(true);
 
       if (user.sessionToken) {
         localStorage.setItem(
@@ -207,6 +234,14 @@ export default function App() {
       if (e2eeKeysRef.current) {
         newSocket.emit('user:update', { publicKey: e2eeKeysRef.current.publicKeyJwk });
       }
+
+      if (user.isReconnect) {
+        setIsLoggingIn(false);
+        setCurrentUser(user);
+        return;
+      }
+
+      setIsLoggingIn(true);
       if (user.status !== 'offline') playMsnSound('login');
       setTimeout(() => {
         setIsLoggingIn(false);
@@ -224,7 +259,15 @@ export default function App() {
         if (maybeKey) peerKeysRef.current[item.id] = maybeKey;
       });
       setUsers(u);
-      setSelectedContact((curr) => (curr ? u.find((item) => item.id === curr.id) || curr : null));
+      setSelectedContact((curr) => {
+        if (!curr) return null;
+        const updated = u.find((item) => item.email === curr.email || item.id === curr.id);
+        if (updated) {
+          newSocket.emit('chat:history', { contactId: updated.id, contactEmail: updated.email });
+          return updated;
+        }
+        return curr;
+      });
     });
     newSocket.on('stories:update', (list: MsnStory[]) => setStories(list));
 
@@ -307,7 +350,10 @@ export default function App() {
       setMessages((p) => ({ ...p, [msg.roomId]: [...(p[msg.roomId] || []), msg] }));
     });
 
-    return () => { newSocket.disconnect(); };
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      newSocket.disconnect();
+    };
   }, []);
   const handleSelectContact = (contact: UserSession | null, activeSock: Socket | null = socket) => {
     setSelectedContact(contact);
@@ -390,6 +436,7 @@ export default function App() {
 
       socket.emit('chat:message', {
         to: selectedContact.id,
+        toEmail: selectedContact.email,
         ...payload,
         text: wireText,
         senderPublicKey: myKeys?.publicKeyJwk
@@ -747,7 +794,7 @@ export default function App() {
       </div>
     );
   }
-  const visibleUsers = users.filter((u) => u.id !== socket?.id && u.status !== 'offline');
+  const visibleUsers = users.filter((u) => u.email !== currentUser.email && u.id !== socket?.id);
 
   return (
     <div className="kovio-chat-wrapper h-dvh flex flex-col relative overflow-hidden bg-gradient-to-br from-[#bce6ff] via-[#dff3ff] to-[#a9defc]">
