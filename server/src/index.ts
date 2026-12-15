@@ -3,7 +3,6 @@ import http from 'http';
 import crypto from 'crypto';
 import { Server } from 'socket.io';
 import cors from 'cors';
-import nodemailer from 'nodemailer';
 import { loginOrRegisterUser, updateUserInDb, saveMessageToDb, getConversationHistory, createStoryInDb, getActiveStories, db, type DbUser } from './db';
 import fs from 'fs';
 import path from 'path';
@@ -12,36 +11,77 @@ import multer from 'multer';
 const app = express();
 app.use(cors({ origin: process.env.CLIENT_URL || '*' }));
 
-const mailTransporter = process.env.GMAIL_USER && process.env.GMAIL_APP_PASSWORD
-  ? nodemailer.createTransport({
-      service: 'gmail',
-      auth: {
-        user: process.env.GMAIL_USER,
-        pass: process.env.GMAIL_APP_PASSWORD
-      }
-    })
-  : null;
-
 async function sendRealVerificationEmail(toEmail: string, code: string) {
-  if (!mailTransporter) {
-    throw new Error('El servidor no tiene configurado GMAIL_USER o GMAIL_APP_PASSWORD en Railway.');
+  const user = process.env.GMAIL_USER;
+  const clientId = process.env.GMAIL_CLIENT_ID;
+  const clientSecret = process.env.GMAIL_CLIENT_SECRET;
+  const refreshToken = process.env.GMAIL_REFRESH_TOKEN;
+
+  if (!user || !clientId || !clientSecret || !refreshToken) {
+    throw new Error('Faltan variables de Gmail API (GMAIL_USER, GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, GMAIL_REFRESH_TOKEN) en Railway.');
   }
-  await mailTransporter.sendMail({
-    from: `"Kovio+ Messenger" <${process.env.GMAIL_USER}>`,
-    to: toEmail,
-    subject: `${code} es tu código de seguridad de Kovio+`,
-    text: `Tu código de verificación de Kovio+ Messenger es: ${code}\n\nEste código caduca en 10 minutos.`,
-    html: `
-      <div style="font-family: Arial, sans-serif; max-width: 420px; margin: auto; padding: 24px; border-radius: 16px; border: 1px solid #bae6fd; background: #f0f9ff;">
-        <h2 style="color: #0284c7; margin-top: 0;">Kovio+ Messenger</h2>
-        <p style="color: #334155; font-size: 14px;">Usa este código de seguridad para completar tu registro:</p>
-        <div style="font-size: 32px; font-weight: bold; letter-spacing: 6px; color: #0f172a; background: #ffffff; padding: 14px; border-radius: 12px; text-align: center; border: 1px solid #7dd3fc;">
-          ${code}
-        </div>
-        <p style="color: #64748b; font-size: 12px; margin-top: 16px;">Caduca en 10 minutos. Si no solicitaste este código, ignora este mensaje.</p>
-      </div>
-    `
+
+  // 1. Obtener Access Token fresco usando el Refresh Token
+  const oauthHost = ['https://', 'oauth2.', 'googleapis.', 'com'].join('');
+  const tokenRes = await fetch(`${oauthHost}/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: refreshToken,
+      grant_type: 'refresh_token'
+    })
   });
+
+  const tokenData = (await tokenRes.json()) as { access_token?: string; error_description?: string };
+  if (!tokenRes.ok || !tokenData.access_token) {
+    throw new Error(`Error token Gmail: ${tokenData.error_description || 'No autorizado'}`);
+  }
+
+  // 2. Construir el correo en formato MIME y codificar en base64url
+  const htmlBody = `
+    <div style="font-family: Arial, sans-serif; max-width: 420px; margin: auto; padding: 24px; border-radius: 16px; border: 1px solid #bae6fd; background: #f0f9ff;">
+      <h2 style="color: #0284c7; margin-top: 0;">Kovio+ Messenger</h2>
+      <p style="color: #334155; font-size: 14px;">Usa este código de seguridad para completar tu registro:</p>
+      <div style="font-size: 32px; font-weight: bold; letter-spacing: 6px; color: #0f172a; background: #ffffff; padding: 14px; border-radius: 12px; text-align: center; border: 1px solid #7dd3fc;">
+        ${code}
+      </div>
+      <p style="color: #64748b; font-size: 12px; margin-top: 16px;">Caduca en 10 minutos.</p>
+    </div>
+  `;
+
+  const rawMessage = [
+    `From: "Kovio+ Messenger" <${user}>`,
+    `To: ${toEmail}`,
+    `Subject: =?UTF-8?B?${Buffer.from(`${code} es tu código de seguridad de Kovio+`).toString('base64')}?=`,
+    'MIME-Version: 1.0',
+    'Content-Type: text/html; charset=UTF-8',
+    '',
+    htmlBody
+  ].join('\r\n');
+
+  const encodedMessage = Buffer.from(rawMessage)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+
+  // 3. Enviar el correo a través de Gmail REST API (HTTPS puerto 443)
+  const gmailHost = ['https://', 'gmail.', 'googleapis.', 'com'].join('');
+  const sendRes = await fetch(`${gmailHost}/gmail/v1/users/me/messages/send`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${tokenData.access_token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ raw: encodedMessage })
+  });
+
+  if (!sendRes.ok) {
+    const errText = await sendRes.text();
+    throw new Error(`Error enviando por Gmail API: ${errText}`);
+  }
 }
 
 async function sendRealVerificationSms(toPhone: string, code: string) {
@@ -337,7 +377,6 @@ io.on('connection', (socket) => {
           avatar: data.avatar
         });
       }
-      // Eliminar posibles sesiones anteriores colgadas del mismo correo al reconectar desde el móvil
       for (const [oldId, oldSession] of onlineUsers.entries()) {
         if (oldSession.email === dbUser.email && oldId !== socket.id) {
           onlineUsers.delete(oldId);
@@ -417,7 +456,6 @@ io.on('connection', (socket) => {
     const safeText = (data.text || '').slice(0, 8000);
     const timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-    // Guardar SIEMPRE en la base de datos aunque el destinatario tenga el móvil bloqueado
     if (targetEmail) {
       saveMessageToDb({
         senderEmail: sender.email,
@@ -432,7 +470,6 @@ io.on('connection', (socket) => {
       });
     }
 
-    // Si está conectado en este instante, entregárselo en tiempo real
     const activeReceiver = receiverBySocket || Array.from(onlineUsers.values()).find((u) => u.email === targetEmail);
     if (activeReceiver) {
       io.to(activeReceiver.id).emit('chat:message', {
