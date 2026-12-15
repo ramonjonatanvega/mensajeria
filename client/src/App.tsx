@@ -93,6 +93,7 @@ export default function App() {
   const [password, setPassword] = useState('');
   const [smsCode, setSmsCode] = useState('');
   const [codeSentInfo, setCodeSentInfo] = useState<{ target: string; channel: 'email' | 'sms' } | null>(null);
+  const [isSendingCode, setIsSendingCode] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [isRegisterMode, setIsRegisterMode] = useState(false);
@@ -115,7 +116,6 @@ export default function App() {
 
           const release = await res.json();
           const ultimaVersion = (release.tag_name || '').replace(/^v/, '');
-
           if (ultimaVersion && ultimaVersion !== APP_VERSION) {
             const apkAsset = release.assets?.find((a: { name: string }) => a.name.endsWith('.apk'));
             if (apkAsset) {
@@ -131,22 +131,27 @@ export default function App() {
         return;
       }
 
-      try {
-        const update = await check();
-        if (update) {
-          await update.downloadAndInstall();
-          await relaunch();
+      if ('__TAURI_INTERNALS__' in window) {
+        try {
+          const update = await check();
+          if (update) {
+            await update.downloadAndInstall();
+            await relaunch();
+          }
+        } catch (e) {
+          console.log('Sin actualizaciones en escritorio:', e);
         }
-      } catch (e) {
-        console.log('Sin actualizaciones en escritorio:', e);
       }
     };
 
     verificarActualizacion();
   }, []);
+
   useEffect(() => {
-    const serverUrl = import.meta.env.VITE_SERVER_URL || 'http://localhost:3001';
+    const RAILWAY_URL = 'https://railway.app';
+    const serverUrl = import.meta.env.VITE_SERVER_URL || RAILWAY_URL;
     const newSocket = io(serverUrl, {
+      transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionAttempts: Infinity,
       reconnectionDelay: 1000,
@@ -211,8 +216,14 @@ export default function App() {
     });
 
     newSocket.on('auth:code_sent', (info: { target: string; channel: 'email' | 'sms' }) => {
+      setIsSendingCode(false);
       setLoginError(null);
       setCodeSentInfo(info);
+    });
+
+    newSocket.on('auth:code_error', (msg: string) => {
+      setIsSendingCode(false);
+      setLoginError(msg);
     });
 
     newSocket.on('user:login_success', (user: UserSession & { sessionToken?: string; isReconnect?: boolean }) => {
@@ -240,7 +251,6 @@ export default function App() {
         setCurrentUser(user);
         return;
       }
-
       setIsLoggingIn(true);
       if (user.status !== 'offline') playMsnSound('login');
       setTimeout(() => {
@@ -349,12 +359,12 @@ export default function App() {
       playMsnSound('message');
       setMessages((p) => ({ ...p, [msg.roomId]: [...(p[msg.roomId] || []), msg] }));
     });
-
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       newSocket.disconnect();
     };
   }, []);
+
   const handleSelectContact = (contact: UserSession | null, activeSock: Socket | null = socket) => {
     setSelectedContact(contact);
     if (contact && activeSock) {
@@ -372,9 +382,22 @@ export default function App() {
   };
 
   const handleSendVerificationCode = () => {
-    if (!socket || !email.trim()) return;
+    if (!email.trim()) {
+      setLoginError('Escribe primero tu correo electrónico o teléfono.');
+      return;
+    }
+    if (!socket || !socket.connected) {
+      setLoginError('Conectando con el servidor... Espera un segundo y pulsa de nuevo.');
+      socket?.connect();
+      return;
+    }
     setLoginError(null);
+    setCodeSentInfo(null);
+    setIsSendingCode(true);
     socket.emit('auth:send_verification_code', { target: getFullPhoneOrEmail() });
+    setTimeout(() => {
+      setIsSendingCode(false);
+    }, 8000);
   };
 
   const handleLogin = (e: React.FormEvent) => {
@@ -453,7 +476,6 @@ export default function App() {
       color: payload.color,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     };
-
     setMessages((p) => ({ ...p, [targetId]: [...(p[targetId] || []), myMsg] }));
   };
 
@@ -474,6 +496,7 @@ export default function App() {
     setTimeout(() => setActiveWink(null), 2600);
     setMessages((p) => ({ ...p, [selectedContact.id]: [...(p[selectedContact.id] || []), { fromId: 'me', senderName: currentUser.username, text: `${winkEmoji} Enviaste un guiño: ${winkName}`, timestamp: '', isSystem: true }] }));
   };
+
   if (!currentUser) {
     const isConnected = status !== 'offline';
 
@@ -545,7 +568,6 @@ export default function App() {
                   ⚠️ {loginError}
                 </div>
               )}
-
               {codeSentInfo && (
                 <div className="w-full mt-3 text-[11px] text-sky-900 bg-sky-50 border border-sky-300 rounded-xl px-3 py-2 font-medium text-center">
                   {codeSentInfo.channel === 'email' ? (
@@ -605,10 +627,11 @@ export default function App() {
                   {isRegisterMode && (
                     <button
                       type="button"
+                      disabled={isSendingCode}
                       onClick={handleSendVerificationCode}
-                      className="shrink-0 px-2.5 py-1.5 rounded-lg bg-sky-100 hover:bg-sky-200 text-[#0369a1] font-bold text-[10px] cursor-pointer transition"
+                      className="shrink-0 px-2.5 py-1.5 rounded-lg bg-sky-100 hover:bg-sky-200 disabled:opacity-60 text-[#0369a1] font-bold text-[10px] cursor-pointer transition"
                     >
-                      Enviar código
+                      {isSendingCode ? 'Enviando...' : 'Enviar código'}
                     </button>
                   )}
                 </div>
@@ -668,7 +691,6 @@ export default function App() {
                     </div>
                   </div>
                 )}
-
                 <div className="flex items-center justify-between bg-white border border-[#bae6fd] rounded-xl px-3.5 py-2 text-xs shadow-[inset_0_1px_2px_rgba(2,132,199,0.06)]">
                   <span className="text-slate-500 font-medium flex items-center gap-2">
                     <span
@@ -891,7 +913,6 @@ export default function App() {
           fill="rgba(255, 255, 255, 0.45)"
         />
       </svg>
-
       <ChatPanel
         socket={socket}
         currentUser={currentUser}
