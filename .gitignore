@@ -2,3 +2,7 @@
 .env
 server/.env
 client/.env
+
+.env
+server/.env
+client/.env
