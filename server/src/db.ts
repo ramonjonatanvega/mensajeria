@@ -64,7 +64,7 @@ export interface DbUser {
   avatar: string;
 }
 
-export async function loginOrRegisterUser(data: { email: string; username: string; password?: string; avatar?: string }): Promise<DbUser> {
+export async function loginOrRegisterUser(data: { email: string; username: string; password?: string; avatar?: string; isRegister?: boolean }): Promise<DbUser> {
   const rawIdentifier = (data.email || '').trim().toLowerCase();
   const isPhone = /^\+?\d[\d\s-]{6,18}$/.test(rawIdentifier);
   const cleanIdentifier = isPhone ? rawIdentifier.replace(/[\s-]/g, '') : rawIdentifier;
@@ -78,6 +78,10 @@ export async function loginOrRegisterUser(data: { email: string; username: strin
   let user = stmt.get(cleanIdentifier) as unknown as DbUser | undefined;
 
   if (!user) {
+    if (data.isRegister === false) {
+      throw new Error('No existe ninguna cuenta con ese correo o teléfono. Pulsa en "Regístrate" abajo.');
+    }
+
     const strongPasswordRegex = /^(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,}$/;
     if (!strongPasswordRegex.test(rawPassword)) {
       throw new Error('La contraseña debe tener al menos 8 caracteres, una mayúscula, un número y un símbolo (ej. Kovio2026!).');
@@ -88,14 +92,42 @@ export async function loginOrRegisterUser(data: { email: string; username: strin
     insert.run(cleanIdentifier, data.username.trim(), hash, data.avatar || data.username.trim());
     user = stmt.get(cleanIdentifier) as unknown as DbUser;
   } else {
+    if (data.isRegister) {
+      throw new Error('Ya existe una cuenta registrada con ese correo o teléfono. Inicia sesión o pulsa "Olvidé mi contraseña".');
+    }
     const valid = await bcrypt.compare(rawPassword, user.password_hash);
     if (!valid) throw new Error('Contraseña incorrecta para esta cuenta.');
-    db.prepare('UPDATE users SET username = ? WHERE email = ?').run(data.username.trim(), cleanIdentifier);
+    if (data.username && data.username.trim() && data.username.trim() !== 'Usuario') {
+      db.prepare('UPDATE users SET username = ? WHERE email = ?').run(data.username.trim(), cleanIdentifier);
+    }
     user = stmt.get(cleanIdentifier) as unknown as DbUser;
   }
 
   return user;
 }
+
+export async function resetUserPasswordInDb(identifier: string, newPassword: string): Promise<DbUser> {
+  const rawIdentifier = (identifier || '').trim().toLowerCase();
+  const isPhone = /^\+?\d[\d\s-]{6,18}$/.test(rawIdentifier);
+  const cleanIdentifier = isPhone ? rawIdentifier.replace(/[\s-]/g, '') : rawIdentifier;
+
+  const stmt = db.prepare('SELECT * FROM users WHERE email = ?');
+  const existingUser = stmt.get(cleanIdentifier) as unknown as DbUser | undefined;
+  if (!existingUser) {
+    throw new Error('No existe ninguna cuenta registrada con ese correo o teléfono.');
+  }
+
+  const cleanNewPass = (newPassword || '').trim();
+  const strongPasswordRegex = /^(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,}$/;
+  if (!strongPasswordRegex.test(cleanNewPass)) {
+    throw new Error('La nueva contraseña debe tener mínimo 8 caracteres, una mayúscula, un número y un símbolo.');
+  }
+
+  const newHash = await bcrypt.hash(cleanNewPass, 12);
+  db.prepare('UPDATE users SET password_hash = ? WHERE email = ?').run(newHash, cleanIdentifier);
+  return stmt.get(cleanIdentifier) as unknown as DbUser;
+}
+
 export function updateUserInDb(email: string, data: { subnick?: string; nowPlaying?: string; avatar?: string }) {
   const cleanEmail = email.trim().toLowerCase();
   if (data.subnick !== undefined) db.prepare('UPDATE users SET subnick = ? WHERE email = ?').run(data.subnick, cleanEmail);
@@ -135,7 +167,7 @@ export function getConversationHistory(emailA: string, emailB: string) {
   const a = emailA.toLowerCase();
   const b = emailB.toLowerCase();
   const stmt = db.prepare(`
-    SELECT sender_email, sender_name, text, media_url, media_type, color, timestamp
+    SELECT sender_email, sender_name, text, media_url, media_type, color, is_read, timestamp
     FROM messages
     WHERE (sender_email = ? AND receiver_email = ?) OR (sender_email = ? AND receiver_email = ?)
     ORDER BY id ASC
@@ -148,6 +180,7 @@ export function getConversationHistory(emailA: string, emailB: string) {
     media_url: string | null;
     media_type: string | null;
     color: string;
+    is_read: number;
     timestamp: string;
   }>;
 }

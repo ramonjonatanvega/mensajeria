@@ -31,9 +31,6 @@ declare global {
 const APP_VERSION = '0.1.5';
 const RAILWAY_URL = ['https://', 'mensajeria-production-da783906', '.up.', 'railway.app'].join('');
 
-/**
- * Actualiza el numerito (badge) en el icono de la APK de Android y en navegadores compatibles.
- */
 function syncAppIconBadge(totalCount: number) {
   const safeTotal = Math.max(0, totalCount);
   try {
@@ -58,9 +55,6 @@ function syncAppIconBadge(totalCount: number) {
   }
 }
 
-/**
- * Dispara una notificación nativa del sistema (Android barra superior + sonido + numerito en icono).
- */
 function triggerSystemNotification(title: string, body: string, isCall: boolean, totalBadge: number) {
   const safeTotal = Math.max(1, totalBadge);
   try {
@@ -150,7 +144,6 @@ export default function App() {
   const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({});
   const [inputText, setInputText] = useState('');
 
-  // Conteo de mensajes sin leer por contacto/sala y llamadas perdidas sin revisar
   const [unreadByChat, setUnreadByChat] = useState<Record<string, number>>({});
   const [unseenMissedCalls, setUnseenMissedCalls] = useState<number>(0);
 
@@ -182,6 +175,7 @@ export default function App() {
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [isRegisterMode, setIsRegisterMode] = useState(false);
+  const [isRecoveryMode, setIsRecoveryMode] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [status, setStatus] = useState<UserSession['status']>('online');
@@ -201,7 +195,6 @@ export default function App() {
     activeTargetIdRef.current = selectedGroup ? selectedGroup.id : selectedContact?.id;
   }, [selectedGroup, selectedContact]);
 
-  // Suma total: mensajes sin leer + llamadas perdidas sin ver (ej. 6 + 5 = 11)
   const totalUnreadMessages = useMemo(
     () => Object.values(unreadByChat).reduce((acc, n) => acc + n, 0),
     [unreadByChat]
@@ -357,10 +350,6 @@ export default function App() {
 
     verificarActualizacion();
   }, []);
-  /**
-   * Inicializa la conexión en tiempo real con el servidor en Railway mediante Socket.IO,
-   * restaura la sesión guardada en localStorage y escucha todos los eventos.
-   */
   useEffect(() => {
     const serverUrl = import.meta.env.VITE_SERVER_URL || RAILWAY_URL;
     const newSocket = io(serverUrl, {
@@ -437,6 +426,8 @@ export default function App() {
     newSocket.on('user:login_success', (user: UserSession & { sessionToken?: string; isReconnect?: boolean }) => {
       setLoginError(null);
       setCodeSentInfo(null);
+      setIsRecoveryMode(false);
+      setIsRegisterMode(false);
 
       if (user.sessionToken) {
         localStorage.setItem(
@@ -886,6 +877,27 @@ export default function App() {
       return;
     }
 
+    if (isRecoveryMode) {
+      const strongRegex = /^(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,}$/;
+      if (smsCode.trim().length !== 6) {
+        setLoginError('Pulsa "Enviar código" e introduce el código de recuperación de 6 dígitos recibido.');
+        return;
+      }
+      if (!strongRegex.test(finalPassword)) {
+        setLoginError('La nueva contraseña debe tener mínimo 8 caracteres, una mayúscula, un número y un símbolo.');
+        return;
+      }
+      setLoginError(null);
+      socket.emit('auth:reset_password', {
+        email: finalIdentifier,
+        smsCode: smsCode.trim(),
+        newPassword: finalPassword,
+        status,
+        publicKey: e2eeKeysRef.current?.publicKeyJwk
+      });
+      return;
+    }
+
     if (isRegisterMode) {
       const strongRegex = /^(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,}$/;
       if (!strongRegex.test(finalPassword)) {
@@ -1102,7 +1114,9 @@ export default function App() {
                 <h1 className="text-[44px] leading-none font-black tracking-tight bg-gradient-to-r from-[#0284c7] via-[#0ea5e9] to-[#22c55e] bg-clip-text text-transparent drop-shadow-[0_2px_3px_rgba(14,165,233,0.18)]">
                   Kovio<sup className="text-2xl text-[#22c55e] font-black ml-0.5">+</sup>
                 </h1>
-                <p className="text-xs font-semibold text-[#3b6e8c] mt-1">Conecta con tu mundo</p>
+                <p className="text-xs font-semibold text-[#3b6e8c] mt-1">
+                  {isRecoveryMode ? 'Recuperar acceso a tu cuenta' : 'Conecta con tu mundo'}
+                </p>
               </div>
 
               {loginError && (
@@ -1122,7 +1136,7 @@ export default function App() {
               )}
 
               <div className="w-full mt-4 bg-white/80 backdrop-blur-md rounded-[26px] p-4 border border-white shadow-[0_4px_16px_rgba(14,116,144,0.06),inset_0_1px_3px_rgba(255,255,255,1)] space-y-2.5">
-                {isRegisterMode && (
+                {isRegisterMode && !isRecoveryMode && (
                   <div className="relative flex items-center bg-white border border-[#bae6fd] rounded-xl shadow-[inset_0_1px_2px_rgba(2,132,199,0.06)] focus-within:border-[#38bdf8]">
                     <User className="w-4 h-4 text-[#7dd3fc] ml-3.5 shrink-0" />
                     <input
@@ -1161,13 +1175,13 @@ export default function App() {
                     onChange={(e) => {
                       setEmail(e.target.value);
                       setCodeSentInfo(null);
-                      if (!isRegisterMode && e.target.value.includes('@')) {
+                      if (!isRegisterMode && !isRecoveryMode && e.target.value.includes('@')) {
                         setUsername(e.target.value.split('@')[0]);
                       }
                     }}
                     className="w-full px-2.5 py-2.5 text-xs font-medium text-slate-700 bg-transparent focus:outline-none min-w-0"
                   />
-                  {isRegisterMode && (
+                  {(isRegisterMode || isRecoveryMode) && (
                     <button
                       type="button"
                       disabled={isSendingCode}
@@ -1179,7 +1193,7 @@ export default function App() {
                   )}
                 </div>
 
-                {isRegisterMode && (
+                {(isRegisterMode || isRecoveryMode) && (
                   <div className="relative flex items-center bg-white border border-emerald-300 rounded-xl shadow-[inset_0_1px_2px_rgba(34,197,94,0.08)] focus-within:border-emerald-500 px-3.5 py-2">
                     <Smartphone className="w-4 h-4 text-emerald-500 mr-2.5 shrink-0" />
                     <input
@@ -1198,7 +1212,9 @@ export default function App() {
                 <div className="relative flex items-center bg-white border border-[#bae6fd] rounded-xl shadow-[inset_0_1px_2px_rgba(2,132,199,0.06)] focus-within:border-[#38bdf8] px-3.5 py-1.5">
                   <Lock className="w-4 h-4 text-[#7dd3fc] mr-2.5 shrink-0" />
                   <div className="flex-1 flex flex-col">
-                    <span className="text-[9px] font-semibold text-slate-400 leading-tight">Contraseña</span>
+                    <span className="text-[9px] font-semibold text-slate-400 leading-tight">
+                      {isRecoveryMode ? 'Nueva contraseña' : 'Contraseña'}
+                    </span>
                     <input
                       type={showPassword ? 'text' : 'password'}
                       required
@@ -1217,9 +1233,11 @@ export default function App() {
                   </button>
                 </div>
 
-                {isRegisterMode && (
+                {(isRegisterMode || isRecoveryMode) && (
                   <div className="px-2.5 py-1.5 rounded-xl bg-sky-50/90 border border-sky-200/80 text-[10px] space-y-0.5">
-                    <p className="font-bold text-sky-900">Requisitos de contraseña segura:</p>
+                    <p className="font-bold text-sky-900">
+                      {isRecoveryMode ? 'Requisitos de la nueva contraseña:' : 'Requisitos de contraseña segura:'}
+                    </p>
                     <div className="grid grid-cols-2 gap-x-2 text-slate-500">
                       <span className={password.length >= 8 ? 'text-emerald-600 font-bold' : ''}>
                         {password.length >= 8 ? '✓' : '•'} Mínimo 8 caracteres
@@ -1264,26 +1282,33 @@ export default function App() {
                   </select>
                 </div>
 
-                <div className="flex items-center justify-between text-[11px] px-0.5 pt-0.5">
-                  <label className="flex items-center gap-1.5 text-slate-500 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={rememberMe}
-                      onChange={(e) => setRememberMe(e.target.checked)}
-                      className="rounded border-sky-300 text-sky-600 focus:ring-0 cursor-pointer"
-                    />
-                    Recordar sesión
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      alert('Para recuperar acceso o crear una cuenta con otro correo/teléfono, pulsa en "Regístrate" abajo.')
-                    }
-                    className="font-bold text-[#0369a1] hover:underline cursor-pointer"
-                  >
-                    Olvidé mi contraseña
-                  </button>
-                </div>
+                {!isRecoveryMode && (
+                  <div className="flex items-center justify-between text-[11px] px-0.5 pt-0.5">
+                    <label className="flex items-center gap-1.5 text-slate-500 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={rememberMe}
+                        onChange={(e) => setRememberMe(e.target.checked)}
+                        className="rounded border-sky-300 text-sky-600 focus:ring-0 cursor-pointer"
+                      />
+                      Recordar sesión
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsRecoveryMode(true);
+                        setIsRegisterMode(false);
+                        setLoginError(null);
+                        setCodeSentInfo(null);
+                        setSmsCode('');
+                        setPassword('');
+                      }}
+                      className="font-bold text-[#0369a1] hover:underline cursor-pointer"
+                    >
+                      Olvidé mi contraseña
+                    </button>
+                  </div>
+                )}
 
                 <button
                   type="submit"
@@ -1291,31 +1316,53 @@ export default function App() {
                 >
                   <span className="absolute inset-x-3 top-0.5 h-1/2 bg-gradient-to-b from-white/50 to-white/10 rounded-full pointer-events-none" />
                   <span className="relative drop-shadow-xs">
-                    {isRegisterMode ? 'Registrarse' : 'Iniciar sesión'}
+                    {isRecoveryMode
+                      ? 'Restablecer contraseña y entrar'
+                      : isRegisterMode
+                      ? 'Registrarse'
+                      : 'Iniciar sesión'}
                   </span>
                 </button>
               </div>
 
               <div className="mt-4 text-center space-y-1">
-                <p className="text-[11px] text-slate-600">
-                  {isRegisterMode ? '¿Ya tienes cuenta?' : '¿No tienes cuenta?'}{' '}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsRegisterMode((prev) => !prev);
-                      setLoginError(null);
-                      setCodeSentInfo(null);
-                    }}
-                    className="font-bold text-[#0369a1] hover:underline cursor-pointer"
-                  >
-                    {isRegisterMode ? 'Iniciar sesión' : 'Regístrate'}
-                  </button>
-                </p>
+                {isRecoveryMode ? (
+                  <p className="text-[11px] text-slate-600">
+                    ¿Recordaste tu contraseña?{' '}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsRecoveryMode(false);
+                        setLoginError(null);
+                        setCodeSentInfo(null);
+                        setSmsCode('');
+                      }}
+                      className="font-bold text-[#0369a1] hover:underline cursor-pointer"
+                    >
+                      Volver a iniciar sesión
+                    </button>
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-slate-600">
+                    {isRegisterMode ? '¿Ya tienes cuenta?' : '¿No tienes cuenta?'}{' '}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsRegisterMode((prev) => !prev);
+                        setLoginError(null);
+                        setCodeSentInfo(null);
+                      }}
+                      className="font-bold text-[#0369a1] hover:underline cursor-pointer"
+                    >
+                      {isRegisterMode ? 'Iniciar sesión' : 'Regístrate'}
+                    </button>
+                  </p>
+                )}
                 <div>
                   <button
                     type="button"
                     onClick={() =>
-                      alert(`Kovio+ Messenger v${APP_VERSION}\n• Inicia sesión o regístrate con tu correo o número de teléfono.`)
+                      alert(`Kovio+ Messenger v${APP_VERSION}\n• Inicia sesión, regístrate o recupera tu contraseña con tu correo o teléfono.`)
                     }
                     className="text-[11px] font-bold text-[#0369a1] hover:underline cursor-pointer"
                   >
@@ -1362,7 +1409,6 @@ export default function App() {
       </div>
     );
   }
-
   const visibleUsers = users.filter((u) => u.email !== currentUser.email && u.id !== socket?.id);
 
   return (
