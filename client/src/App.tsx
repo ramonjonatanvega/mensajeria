@@ -11,9 +11,13 @@ import { getOrCreateE2EEKeys, encryptMessageE2EE, decryptMessageE2EE } from './u
 import { COUNTRY_DIAL_CODES } from './utils/countryCodes';
 import { User, Lock, Eye, EyeOff, Smartphone } from 'lucide-react';
 
-const APP_VERSION = '0.1.2';
+const APP_VERSION = '0.1.5';
 const RAILWAY_URL = ['https://', 'mensajeria-production-da783906', '.up.', 'railway.app'].join('');
 
+/**
+ * Genera mediante Web Audio API un efecto vibratorio estilo zumbido clásico de MSN
+ * como respaldo si el navegador bloquea o no encuentra el archivo /sounds/nudge.mp3.
+ */
 function playSynthMsnNudge() {
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const ctx = new AudioCtx();
@@ -38,6 +42,9 @@ function playSynthMsnNudge() {
   });
 }
 
+/**
+ * Reproduce los efectos de sonido de Kovio+ (zumbido, nuevo mensaje, inicio de sesión, guiño o llamada).
+ */
 function playMsnSound(type: 'nudge' | 'message' | 'login' | 'wink' | 'call') {
   const soundFiles: Partial<Record<typeof type, string>> = {
     nudge: '/sounds/nudge.mp3',
@@ -69,6 +76,7 @@ function playMsnSound(type: 'nudge' | 'message' | 'login' | 'wink' | 'call') {
 }
 
 export default function App() {
+  // Estados principales de sesión, contactos, grupos y mensajería
   const [socket, setSocket] = useState<Socket | null>(null);
   const [currentUser, setCurrentUser] = useState<Omit<UserSession, 'id'> | null>(null);
   const [users, setUsers] = useState<UserSession[]>([]);
@@ -78,6 +86,8 @@ export default function App() {
   const [selectedGroup, setSelectedGroup] = useState<GroupRoom | null>(null);
   const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({});
   const [inputText, setInputText] = useState('');
+
+  // Estados de interactividad MSN (zumbidos, guiños, juegos y llamadas WebRTC)
   const [isNudging, setIsNudging] = useState(false);
   const [activeWink, setActiveWink] = useState<{ emoji: string; name: string; sender: string } | null>(null);
   const [gameInvite, setGameInvite] = useState<{ fromId: string; senderName: string; gameType: 'tictactoe' | 'checkers' } | null>(null);
@@ -88,6 +98,7 @@ export default function App() {
   const [toastUser, setToastUser] = useState<UserSession | null>(null);
   const [androidUpdate, setAndroidUpdate] = useState<{ version: string; url: string } | null>(null);
 
+  // Estados del formulario de inicio de sesión y registro con verificación
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [dialCode, setDialCode] = useState('+34');
@@ -102,16 +113,36 @@ export default function App() {
   const [loginError, setLoginError] = useState<string | null>(null);
   const [status, setStatus] = useState<UserSession['status']>('online');
 
+  // Referencias mutables para cifrado E2EE y acceso actualizado dentro de eventos Socket.IO
   const e2eeKeysRef = useRef<{ privateKey: CryptoKey; publicKeyJwk: string } | null>(null);
   const peerKeysRef = useRef<Record<string, string>>({});
+  const usersRef = useRef<UserSession[]>([]);
 
+  /**
+   * Comprueba si el remitente de un evento está en la lista de contactos bloqueados.
+   */
+  const isContactBlocked = (senderId: string) => {
+    try {
+      const blocked: string[] = JSON.parse(localStorage.getItem('kovio_blocked_users') || '[]');
+      const sender = usersRef.current.find((u) => u.id === senderId);
+      return sender ? blocked.includes(sender.email) : false;
+    } catch {
+      return false;
+    }
+  };
+
+  /**
+   * Comprueba al arrancar si existe una nueva versión disponible en GitHub (Android APK)
+   * o mediante el actualizador nativo de escritorio (Tauri).
+   */
   useEffect(() => {
     const verificarActualizacion = async () => {
       const esAndroid = /Android/i.test(navigator.userAgent);
 
       if (esAndroid) {
         try {
-          const apiUrl = 'https://github.com' + '/repos/ramonjonatanvega/mensajeria/releases/latest';
+          const host = ['api', 'github', 'com'].join('.');
+          const apiUrl = `https://${host}/repos/ramonjonatanvega/mensajeria/releases/latest`;
           const res = await fetch(apiUrl);
           if (!res.ok) return;
 
@@ -147,7 +178,10 @@ export default function App() {
 
     verificarActualizacion();
   }, []);
-
+  /**
+   * Inicializa la conexión en tiempo real con el servidor en Railway mediante Socket.IO,
+   * restaura la sesión guardada en localStorage y escucha todos los eventos de mensajería.
+   */
   useEffect(() => {
     const serverUrl = import.meta.env.VITE_SERVER_URL || RAILWAY_URL;
     const newSocket = io(serverUrl, {
@@ -159,6 +193,7 @@ export default function App() {
     });
     setSocket(newSocket);
 
+    // Reautentica automáticamente usando el token JWT guardado en el dispositivo
     const authenticateFromStorage = (isReconnect = false) => {
       const saved = localStorage.getItem('kovio_session_data');
       localStorage.removeItem('msn_remembered_user');
@@ -185,6 +220,7 @@ export default function App() {
       }
     };
 
+    // Genera o recupera el par de claves criptográficas E2EE antes de autenticar
     getOrCreateE2EEKeys().then((keys) => {
       e2eeKeysRef.current = keys;
       if (newSocket.connected) {
@@ -198,6 +234,7 @@ export default function App() {
       }
     });
 
+    // Reconecta el socket automáticamente al volver a abrir la app desde segundo plano en móvil
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         if (!newSocket.connected) {
@@ -254,34 +291,71 @@ export default function App() {
         setCurrentUser(user);
       }, 3000);
     });
+
     newSocket.on('user:login_error', (msg: string) => {
       setIsLoggingIn(false);
       setIsSendingCode(false);
       setLoginError(msg);
     });
+
+    // Actualiza la lista global de contactos y marca como "Entregado" (2 checks) si alguien pasa de offline a online
     newSocket.on('users:update', (u: UserSession[]) => {
+      const prevUsers = usersRef.current;
+      usersRef.current = u;
+
       u.forEach((item) => {
         const maybeKey = (item as UserSession & { publicKey?: string }).publicKey;
         if (maybeKey) peerKeysRef.current[item.id] = maybeKey;
+
+        // Si el contacto acaba de conectarse (antes estaba offline o tenía otro ID), marcamos sus mensajes pendientes como entregados
+        const prevMatch = prevUsers.find((p) => p.email === item.email);
+        if (item.status !== 'offline' && prevMatch && (prevMatch.status === 'offline' || prevMatch.id !== item.id)) {
+          setMessages((prevMsgs) => {
+            const oldKey = prevMatch.id;
+            const targetKey = item.id;
+            const list = prevMsgs[oldKey] || prevMsgs[targetKey];
+            if (!list) return prevMsgs;
+
+            const updatedList = list.map((m) =>
+              m.fromId === 'me' && !m.isDelivered ? { ...m, isDelivered: true } : m
+            );
+            const nextMsgs = { ...prevMsgs, [targetKey]: updatedList };
+            if (oldKey !== targetKey) delete nextMsgs[oldKey];
+            return nextMsgs;
+          });
+        }
       });
+
       setUsers(u);
       setSelectedContact((curr) => {
         if (!curr) return null;
         const updated = u.find((item) => item.email === curr.email || item.id === curr.id);
         if (updated) {
+          if (updated.id !== curr.id) {
+            setMessages((prev) => {
+              if (!prev[curr.id]) return prev;
+              const migrated = { ...prev, [updated.id]: prev[curr.id] };
+              delete migrated[curr.id];
+              return migrated;
+            });
+          }
           newSocket.emit('chat:history', { contactId: updated.id, contactEmail: updated.email });
           return updated;
         }
         return curr;
       });
     });
+
     newSocket.on('stories:update', (list: MsnStory[]) => setStories(list));
 
     newSocket.on('user:signin_toast', (u: UserSession) => {
+      if (isContactBlocked(u.id)) return;
       playMsnSound('login');
       setToastUser(u);
       setTimeout(() => setToastUser(null), 4000);
     });
+
+    // Descifra y carga el historial preservando estados de entrega, reproducción y textos ya descifrados
     newSocket.on('chat:history', async (data: { contactId: string; messages: ChatMessage[] }) => {
       const peerPub = peerKeysRef.current[data.contactId];
       const privKey = e2eeKeysRef.current?.privateKey || null;
@@ -291,9 +365,34 @@ export default function App() {
           text: m.text ? await decryptMessageE2EE(m.text, privKey, peerPub) : m.text
         }))
       );
-      setMessages((p) => ({ ...p, [data.contactId]: decryptedList }));
+
+      setMessages((p) => {
+        const existing = p[data.contactId] || [];
+        const playedUrls = new Set(existing.filter((m) => m.isPlayed && m.mediaUrl).map((m) => m.mediaUrl));
+        const deliveredUrls = new Set(existing.filter((m) => m.isDelivered && m.mediaUrl).map((m) => m.mediaUrl));
+
+        const merged = decryptedList.map((m, idx) => {
+          const prevItem = existing[idx];
+          const keepDecryptedText =
+            m.text?.startsWith('🔒 [Mensaje cifrado') && prevItem && !prevItem.text?.startsWith('🔒 [Mensaje cifrado')
+              ? prevItem.text
+              : m.text;
+
+          return {
+            ...m,
+            text: keepDecryptedText,
+            isDelivered: m.isDelivered || Boolean(m.mediaUrl && deliveredUrls.has(m.mediaUrl)) || Boolean(prevItem?.isDelivered),
+            isPlayed: m.isPlayed || Boolean(m.mediaUrl && playedUrls.has(m.mediaUrl)) || Boolean(prevItem?.isPlayed)
+          };
+        });
+
+        return { ...p, [data.contactId]: merged };
+      });
     });
+
+    // Recibe un mensaje nuevo en tiempo real y lo descifra si viene cifrado E2EE
     newSocket.on('chat:message', async (msg: ChatMessage & { senderPublicKey?: string }) => {
+      if (isContactBlocked(msg.fromId)) return;
       playMsnSound('message');
       if (msg.senderPublicKey) {
         peerKeysRef.current[msg.fromId] = msg.senderPublicKey;
@@ -304,8 +403,63 @@ export default function App() {
       setMessages((p) => ({ ...p, [msg.fromId]: [...(p[msg.fromId] || []), { ...msg, text: plainText }] }));
     });
 
-    newSocket.on('chat:typing', (d: { senderName: string; isTyping: boolean }) => setTypingUser(d.isTyping ? d.senderName : null));
+    // Confirmación del servidor: pasa de 1 check (Enviado) a 2 checks (Entregado) cuando el contacto está en línea
+    newSocket.on('chat:delivered', (d: { toId: string; toEmail?: string; clientMsgId?: string; isDelivered: boolean }) => {
+      if (!d.isDelivered) return;
+      setMessages((prev) => {
+        const targetContact = d.toEmail
+          ? usersRef.current.find((u) => u.email === d.toEmail)
+          : undefined;
+        const chatKey = targetContact?.id && prev[targetContact.id] ? targetContact.id : d.toId;
+        const list = prev[chatKey];
+        if (!list) return prev;
+
+        const nextList = list.map((m) => {
+          if (m.fromId === 'me' && (!d.clientMsgId || m.clientMsgId === d.clientMsgId)) {
+            return { ...m, isDelivered: true };
+          }
+          return m;
+        });
+
+        return { ...prev, [chatKey]: nextList };
+      });
+    });
+
+    // Marca la nota de voz exacta como "Reproducido" (2 checks azules) en tiempo real
+    newSocket.on('chat:audio_played', (d: { fromId: string; fromEmail?: string; clientMsgId?: string; mediaUrl?: string; timestamp?: string }) => {
+      setMessages((prev) => {
+        const targetContact = d.fromEmail
+          ? usersRef.current.find((u) => u.email === d.fromEmail)
+          : undefined;
+        const chatKey = targetContact?.id && prev[targetContact.id] ? targetContact.id : d.fromId;
+        const list = prev[chatKey];
+        if (!list) return prev;
+
+        let updatedFlag = false;
+        const nextList = list.map((m) => {
+          const isExactAudio = d.clientMsgId
+            ? m.clientMsgId === d.clientMsgId
+            : d.mediaUrl
+            ? m.mediaUrl === d.mediaUrl
+            : (!d.timestamp || m.timestamp === d.timestamp);
+          if (!updatedFlag && m.fromId === 'me' && m.mediaType === 'audio' && !m.isPlayed && isExactAudio) {
+            updatedFlag = true;
+            return { ...m, isDelivered: true, isPlayed: true };
+          }
+          return m;
+        });
+
+        return { ...prev, [chatKey]: nextList };
+      });
+    });
+
+    newSocket.on('chat:typing', (d: { fromId?: string; senderName: string; isTyping: boolean }) => {
+      if (d.fromId && isContactBlocked(d.fromId)) return;
+      setTypingUser(d.isTyping ? d.senderName : null);
+    });
+
     newSocket.on('chat:nudge', (d: { fromId: string; senderName: string }) => {
+      if (isContactBlocked(d.fromId)) return;
       playMsnSound('nudge');
       setIsNudging(true);
       setTimeout(() => setIsNudging(false), 650);
@@ -314,7 +468,9 @@ export default function App() {
         [d.fromId]: [...(p[d.fromId] || []), { fromId: d.fromId, senderName: d.senderName, text: `⚡ ¡${d.senderName} acaba de enviar un zumbido!`, timestamp: '', isSystem: true }]
       }));
     });
+
     newSocket.on('chat:wink', (d: { fromId: string; senderName: string; winkEmoji: string; winkName: string }) => {
+      if (isContactBlocked(d.fromId)) return;
       playMsnSound('wink');
       setActiveWink({ emoji: d.winkEmoji, name: d.winkName, sender: d.senderName });
       setTimeout(() => setActiveWink(null), 2600);
@@ -323,7 +479,9 @@ export default function App() {
         [d.fromId]: [...(p[d.fromId] || []), { fromId: d.fromId, senderName: d.senderName, text: `${d.winkEmoji} ${d.senderName} envió un guiño: ${d.winkName}`, timestamp: '', isSystem: true }]
       }));
     });
+
     newSocket.on('game:invite', (d: { fromId: string; senderName: string; gameType: 'tictactoe' | 'checkers' }) => {
+      if (isContactBlocked(d.fromId)) return;
       playMsnSound('wink');
       setGameInvite(d);
       setUsers((currUsers) => {
@@ -332,11 +490,14 @@ export default function App() {
         return currUsers;
       });
     });
+
     newSocket.on('game:start', (d: { opponentId: string; gameType: 'tictactoe' | 'checkers'; myTurn: boolean }) => {
       setGameInvite(null);
       setActiveGame(d);
     });
+
     newSocket.on('call:offer', (d: { fromId: string; senderName: string; offer: RTCSessionDescriptionInit; withVideo: boolean }) => {
+      if (isContactBlocked(d.fromId)) return;
       playMsnSound('call');
       setIncomingCall(d);
       setUsers((currUsers) => {
@@ -345,12 +506,14 @@ export default function App() {
         return currUsers;
       });
     });
+
     newSocket.on('group:joined', (group: GroupRoom) => {
       playMsnSound('login');
       setGroups((prev) => (prev.some((g) => g.id === group.id) ? prev : [...prev, group]));
       setSelectedContact(null);
       setSelectedGroup(group);
     });
+
     newSocket.on('group:message', (msg: ChatMessage & { roomId: string }) => {
       playMsnSound('message');
       setMessages((p) => ({ ...p, [msg.roomId]: [...(p[msg.roomId] || []), msg] }));
@@ -362,6 +525,9 @@ export default function App() {
     };
   }, []);
 
+  /**
+   * Selecciona un contacto y solicita su historial de mensajes al servidor.
+   */
   const handleSelectContact = (contact: UserSession | null, activeSock: Socket | null = socket) => {
     setSelectedContact(contact);
     if (contact && activeSock) {
@@ -371,6 +537,9 @@ export default function App() {
 
   const isPhoneInput = /^\+?\d[\d\s-]{2,18}$/.test(email.trim());
 
+  /**
+   * Formatea el identificador final añadiendo el prefijo internacional si es teléfono.
+   */
   const getFullPhoneOrEmail = () => {
     const raw = email.trim();
     if (!isPhoneInput) return raw;
@@ -378,6 +547,9 @@ export default function App() {
     return digits.startsWith('+') ? digits : `${dialCode}${digits}`;
   };
 
+  /**
+   * Solicita el envío de un código de verificación de 6 dígitos por correo o SMS.
+   */
   const handleSendVerificationCode = async () => {
     if (!email.trim()) {
       setLoginError('Escribe primero tu correo electrónico o teléfono.');
@@ -415,6 +587,9 @@ export default function App() {
     }
   };
 
+  /**
+   * Valida los datos del formulario y envía la petición de inicio de sesión o registro.
+   */
   const handleLogin = (e: React.FormEvent) => {
     e.preventDefault();
     if (!socket) return;
@@ -456,13 +631,18 @@ export default function App() {
     });
   };
 
+  /**
+   * Convierte emoticonos clásicos, genera un ID único (clientMsgId) para rastrear
+   * entrega (1 check / 2 checks) y reproducción en tiempo real, y envía el mensaje.
+   */
   const handleSendMessage = async (payload: { text?: string; mediaUrl?: string; mediaType?: 'image' | 'drawing' | 'audio' | 'video' | 'file'; fileName?: string; color?: string }) => {
     const targetId = selectedGroup ? selectedGroup.id : selectedContact?.id;
     if (!targetId || !socket || !currentUser) return;
     const formattedText = payload.text ? parseMsnEmoticons(payload.text) : '';
+    const clientMsgId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
     if (selectedGroup) {
-      socket.emit('group:message', { roomId: selectedGroup.id, ...payload, text: formattedText });
+      socket.emit('group:message', { roomId: selectedGroup.id, clientMsgId, ...payload, text: formattedText });
     } else if (selectedContact) {
       let wireText = formattedText;
       const peerPub = peerKeysRef.current[selectedContact.id];
@@ -475,13 +655,16 @@ export default function App() {
       socket.emit('chat:message', {
         to: selectedContact.id,
         toEmail: selectedContact.email,
+        clientMsgId,
         ...payload,
         text: wireText,
         senderPublicKey: myKeys?.publicKeyJwk
       });
       socket.emit('chat:typing', { to: selectedContact.id, isTyping: false });
     }
+
     const myMsg: ChatMessage = {
+      clientMsgId,
       fromId: 'me',
       senderName: currentUser.username,
       text: formattedText,
@@ -489,33 +672,48 @@ export default function App() {
       mediaType: payload.mediaType,
       fileName: payload.fileName,
       color: payload.color,
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      isDelivered: Boolean(selectedContact && selectedContact.status !== 'offline')
     };
     setMessages((p) => ({ ...p, [targetId]: [...(p[targetId] || []), myMsg] }));
   };
 
+  /**
+   * Envía un zumbido clásico al contacto seleccionado y hace vibrar la ventana local.
+   */
   const handleSendNudge = () => {
     if (!selectedContact || !socket || !currentUser) return;
     socket.emit('chat:nudge', { to: selectedContact.id });
     playMsnSound('nudge');
     setIsNudging(true);
     setTimeout(() => setIsNudging(false), 650);
-    setMessages((p) => ({ ...p, [selectedContact.id]: [...(p[selectedContact.id] || []), { fromId: 'me', senderName: currentUser.username, text: '⚡ Acabas de enviar un zumbido.', timestamp: '', isSystem: true }] }));
+    setMessages((p) => ({
+      ...p,
+      [selectedContact.id]: [...(p[selectedContact.id] || []), { fromId: 'me', senderName: currentUser.username, text: '⚡ Acabas de enviar un zumbido.', timestamp: '', isSystem: true }]
+    }));
   };
 
+  /**
+   * Envía un guiño animado a pantalla completa al contacto seleccionado.
+   */
   const handleSendWink = (winkEmoji: string, winkName: string) => {
     if (!selectedContact || !socket || !currentUser) return;
     socket.emit('chat:wink', { to: selectedContact.id, winkEmoji, winkName });
     playMsnSound('wink');
     setActiveWink({ emoji: winkEmoji, name: winkName, sender: 'Tú' });
     setTimeout(() => setActiveWink(null), 2600);
-    setMessages((p) => ({ ...p, [selectedContact.id]: [...(p[selectedContact.id] || []), { fromId: 'me', senderName: currentUser.username, text: `${winkEmoji} Enviaste un guiño: ${winkName}`, timestamp: '', isSystem: true }] }));
+    setMessages((p) => ({
+      ...p,
+      [selectedContact.id]: [...(p[selectedContact.id] || []), { fromId: 'me', senderName: currentUser.username, text: `${winkEmoji} Enviaste un guiño: ${winkName}`, timestamp: '', isSystem: true }]
+    }));
   };
+  // Si no hay sesión activa, renderiza la pantalla de inicio de sesión y registro de Kovio+
   if (!currentUser) {
     const isConnected = status !== 'offline';
 
     return (
       <div className="h-full min-h-0 w-full overflow-y-auto flex items-center justify-center p-4 relative bg-gradient-to-b from-[#cdeeff] via-[#e2f5ff] to-[#bfe6fb]">
+        {/* Burbujas decorativas flotantes estilo Frutiger Aero */}
         <div className="absolute top-10 left-14 w-32 h-32 rounded-full bg-white/45 border border-white/90 shadow-[inset_0_6px_16px_rgba(255,255,255,0.95),0_8px_20px_rgba(14,165,233,0.1)] pointer-events-none" />
         <div className="absolute top-28 left-44 w-10 h-10 rounded-full bg-sky-200/40 border border-white pointer-events-none" />
         <div className="absolute bottom-12 right-16 w-40 h-40 rounded-full bg-white/45 border border-white/90 shadow-[inset_0_6px_18px_rgba(255,255,255,0.95),0_8px_24px_rgba(14,165,233,0.12)] pointer-events-none" />
@@ -525,8 +723,9 @@ export default function App() {
 
         <form
           onSubmit={handleLogin}
-          className="relative w-full max-w-[355px] overflow-hidden bg-gradient-to-b from-white via-[#f5fbff] to-[#d9f0fc] backdrop-blur-xl rounded-[38px] shadow-[0_24px_55px_rgba(2,132,199,0.24),inset_0_2px_4px_rgba(255,255,255,1)] border-[2.5px] border-white px-6 py-7 flex flex-col items-center"
+          className="relative my-auto w-full max-w-[355px] overflow-hidden bg-gradient-to-b from-white via-[#f5fbff] to-[#d9f0fc] backdrop-blur-xl rounded-[38px] shadow-[0_24px_55px_rgba(2,132,199,0.24),inset_0_2px_4px_rgba(255,255,255,1)] border-[2.5px] border-white px-6 py-7 flex flex-col items-center"
         >
+          {/* Ola inferior decorativa de la tarjeta */}
           <svg
             viewBox="0 0 400 140"
             className="absolute bottom-0 inset-x-0 w-full h-36 pointer-events-none opacity-75"
@@ -544,6 +743,7 @@ export default function App() {
             </defs>
           </svg>
 
+          {/* Burbujas y destellos interiores */}
           <div className="absolute top-8 left-7 w-7 h-7 rounded-full bg-gradient-to-br from-white/90 to-sky-200/50 border border-white shadow-xs pointer-events-none" />
           <div className="absolute top-20 left-5 w-3.5 h-3.5 rounded-full bg-white/80 border border-sky-200 pointer-events-none" />
           <div className="absolute top-10 right-6 w-14 h-14 rounded-full bg-gradient-to-br from-white/80 to-sky-200/40 border border-white/90 shadow-xs pointer-events-none" />
@@ -577,6 +777,7 @@ export default function App() {
                 </h1>
                 <p className="text-xs font-semibold text-[#3b6e8c] mt-1">Conecta con tu mundo</p>
               </div>
+
               {loginError && (
                 <div className="w-full mt-3 text-xs text-red-700 bg-red-50 border border-red-300 rounded-xl px-3 py-2 font-medium text-center">
                   ⚠️ {loginError}
@@ -787,19 +988,20 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() =>
-                      alert('Kovio+ Messenger v1.0\n• Inicia sesión o regístrate con tu correo o número de teléfono.')
+                      alert(`Kovio+ Messenger v${APP_VERSION}\n• Inicia sesión o regístrate con tu correo o número de teléfono.`)
                     }
                     className="text-[11px] font-bold text-[#0369a1] hover:underline cursor-pointer"
                   >
                     Ayuda
                   </button>
                 </div>
-                <p className="text-[10px] text-slate-400 font-medium pt-0.5">Kovio Messenger v1.0</p>
+                <p className="text-[10px] text-slate-400 font-medium pt-0.5">Kovio Messenger v{APP_VERSION}</p>
               </div>
             </div>
           )}
         </form>
 
+        {/* Modal de actualización disponible para Android */}
         {androidUpdate && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
             <div className="w-full max-w-xs bg-white/95 border-2 border-white rounded-3xl p-5 shadow-2xl text-center space-y-3">
@@ -835,6 +1037,7 @@ export default function App() {
     );
   }
 
+  // Filtra al usuario actual para no mostrarse a sí mismo en la lista de contactos
   const visibleUsers = users.filter((u) => u.email !== currentUser.email && u.id !== socket?.id);
 
   return (
@@ -890,6 +1093,7 @@ export default function App() {
         }
       `}</style>
 
+      {/* Burbujas y destellos animados de fondo */}
       <div
         className="absolute top-8 left-8 w-36 h-36 rounded-full bg-white/45 border border-white shadow-[inset_0_6px_18px_rgba(255,255,255,0.95)] pointer-events-none"
         style={{ animation: 'kovioFloatBubble 7s ease-in-out infinite' }}
@@ -999,6 +1203,7 @@ export default function App() {
         toastUser={toastUser}
       />
 
+      {/* Modal de actualización disponible cuando ya se ha iniciado sesión */}
       {androidUpdate && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
           <div className="w-full max-w-xs bg-white/95 border-2 border-white rounded-3xl p-5 shadow-2xl text-center space-y-3">

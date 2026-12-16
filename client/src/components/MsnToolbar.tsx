@@ -1,5 +1,5 @@
-import React, { useState, useRef } from 'react';
-import { Zap, Smile, Sparkles, PenTool, Mic, Square, Paperclip, Palette, Gamepad2, Loader2 } from 'lucide-react';
+import React, { useState, useRef, useEffect } from 'react';
+import { Zap, Smile, Sparkles, PenTool, Mic, Square, Paperclip, Palette, Gamepad2, Loader2, Camera, Video, Send, X, FileText } from 'lucide-react';
 import EmojiPicker, { EmojiStyle } from 'emoji-picker-react';
 import { MSN_WINKS, getAnimatedWinkUrl } from '../utils/msnEmoticons';
 import { uploadMediaFile } from '../utils/fileUpload';
@@ -27,14 +27,32 @@ export function MsnToolbar({
   textColor,
   onChangeColor
 }: MsnToolbarProps) {
-  const [openMenu, setOpenMenu] = useState<'emoticons' | 'winks' | 'games' | 'colors' | null>(null);
+  const [openMenu, setOpenMenu] = useState<'emoticons' | 'winks' | 'games' | 'colors' | 'camera' | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
+  const [pendingPreview, setPendingPreview] = useState<{
+    file?: File;
+    audioDataUrl?: string;
+    label: string;
+    previewUrl: string;
+    kind: 'image' | 'video' | 'audio' | 'file';
+  } | null>(null);
+
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const photoCameraRef = useRef<HTMLInputElement>(null);
+  const videoCameraRef = useRef<HTMLInputElement>(null);
 
-  const toggleMenu = (menu: 'emoticons' | 'winks' | 'games' | 'colors') => {
+  useEffect(() => {
+    return () => {
+      if (pendingPreview?.previewUrl && pendingPreview.previewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(pendingPreview.previewUrl);
+      }
+    };
+  }, [pendingPreview]);
+
+  const toggleMenu = (menu: 'emoticons' | 'winks' | 'games' | 'colors' | 'camera') => {
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
@@ -68,8 +86,16 @@ export function MsnToolbar({
       recorder.onstop = () => {
         const mimeType = recorder.mimeType || supportedType || 'audio/webm';
         const blob = new Blob(chunksRef.current, { type: mimeType });
+        const previewUrl = URL.createObjectURL(blob);
         const reader = new FileReader();
-        reader.onloadend = () => onSendAudio(reader.result as string);
+        reader.onloadend = () => {
+          setPendingPreview({
+            audioDataUrl: reader.result as string,
+            label: 'Nota de voz grabada',
+            previewUrl,
+            kind: 'audio'
+          });
+        };
         reader.readAsDataURL(blob);
         stream.getTracks().forEach((t) => t.stop());
       };
@@ -81,19 +107,52 @@ export function MsnToolbar({
     }
   };
 
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
 
+    const previewUrl = URL.createObjectURL(file);
+    let kind: 'image' | 'video' | 'audio' | 'file' = 'file';
+    if (file.type.startsWith('image/')) kind = 'image';
+    else if (file.type.startsWith('video/')) kind = 'video';
+    else if (file.type.startsWith('audio/')) kind = 'audio';
+
+    setPendingPreview({
+      file,
+      label: file.name,
+      previewUrl,
+      kind
+    });
+  };
+
+  const handleCancelPreview = () => {
+    if (pendingPreview?.previewUrl && pendingPreview.previewUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(pendingPreview.previewUrl);
+    }
+    setPendingPreview(null);
+  };
+
+  const handleConfirmSendPreview = async () => {
+    if (!pendingPreview) return;
+
+    if (pendingPreview.audioDataUrl) {
+      onSendAudio(pendingPreview.audioDataUrl);
+      handleCancelPreview();
+      return;
+    }
+
+    if (!pendingPreview.file) return;
+
     try {
       setIsUploading(true);
-      const uploaded = await uploadMediaFile(file);
+      const uploaded = await uploadMediaFile(pendingPreview.file);
       onSendMedia({
         mediaUrl: uploaded.url,
         mediaType: uploaded.mediaType,
         fileName: uploaded.fileName
       });
+      handleCancelPreview();
     } catch (err) {
       alert((err as Error).message || 'No se pudo subir el archivo.');
     } finally {
@@ -148,6 +207,33 @@ export function MsnToolbar({
       <button type="button" onClick={() => toggleMenu('colors')} title="Color de texto" className="flex items-center gap-1 text-xs font-semibold text-gray-700 hover:bg-gray-200 px-2 py-1 rounded cursor-pointer">
         <Palette className="w-4 h-4" style={{ color: textColor }} />
       </button>
+
+      <button
+        type="button"
+        disabled={isUploading}
+        onClick={() => toggleMenu('camera')}
+        title="Tomar foto o grabar vídeo"
+        className="flex items-center gap-1 text-xs font-semibold text-sky-700 hover:bg-sky-100 px-2 py-1 rounded cursor-pointer disabled:opacity-60"
+      >
+        <Camera className="w-4 h-4" />
+        <span className="hidden sm:inline">Cámara</span>
+      </button>
+      <input
+        ref={photoCameraRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        onChange={handleFileChange}
+        className="hidden"
+      />
+      <input
+        ref={videoCameraRef}
+        type="file"
+        accept="video/*"
+        capture="environment"
+        onChange={handleFileChange}
+        className="hidden"
+      />
       {openMenu === 'emoticons' && (
         <div className="fixed sm:absolute bottom-14 sm:bottom-11 left-2 right-2 sm:right-auto sm:left-2 z-30 shadow-2xl rounded-xl overflow-hidden border-2 border-sky-300 bg-white max-w-full sm:w-[340px]">
           <EmojiPicker
@@ -213,6 +299,116 @@ export function MsnToolbar({
           {['#1e293b', '#0284c7', '#dc2626', '#16a34a', '#9333ea', '#d97706'].map((c) => (
             <button key={c} type="button" onClick={() => { onChangeColor(c); setOpenMenu(null); }} style={{ backgroundColor: c }} className="w-5 h-5 rounded-full cursor-pointer border border-white shadow" />
           ))}
+        </div>
+      )}
+
+      {openMenu === 'camera' && (
+        <div className="fixed sm:absolute bottom-14 sm:bottom-11 right-2 bg-white border border-sky-300 shadow-xl rounded-xl p-2 flex flex-col gap-1 z-30 w-44">
+          <button
+            type="button"
+            onClick={() => {
+              setOpenMenu(null);
+              photoCameraRef.current?.click();
+            }}
+            className="flex items-center gap-2 text-xs text-left px-2.5 py-2 hover:bg-sky-50 rounded-lg cursor-pointer font-bold text-sky-900"
+          >
+            <Camera className="w-4 h-4 text-sky-600" /> Tomar foto
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setOpenMenu(null);
+              videoCameraRef.current?.click();
+            }}
+            className="flex items-center gap-2 text-xs text-left px-2.5 py-2 hover:bg-emerald-50 rounded-lg cursor-pointer font-bold text-emerald-900 border-t border-slate-100"
+          >
+            <Video className="w-4 h-4 text-emerald-600" /> Grabar vídeo
+          </button>
+        </div>
+      )}
+
+      {pendingPreview && (
+        <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-sm bg-white rounded-2xl shadow-2xl border-2 border-sky-200 overflow-hidden flex flex-col">
+            <div className="px-4 py-2.5 bg-gradient-to-r from-[#0284c7] to-[#22c55e] text-white flex items-center justify-between">
+              <span className="text-xs font-bold truncate">Vista previa antes de enviar</span>
+              <button
+                type="button"
+                disabled={isUploading}
+                onClick={handleCancelPreview}
+                className="p-1 rounded-full hover:bg-white/20 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 bg-slate-100 flex flex-col items-center justify-center min-h-[180px] max-h-[60vh] overflow-auto">
+              {pendingPreview.kind === 'image' && (
+                <img
+                  src={pendingPreview.previewUrl}
+                  alt="Vista previa"
+                  className="max-h-72 w-auto rounded-xl shadow-md object-contain bg-white"
+                />
+              )}
+
+              {pendingPreview.kind === 'video' && (
+                <video
+                  src={pendingPreview.previewUrl}
+                  controls
+                  playsInline
+                  className="max-h-72 w-full rounded-xl shadow-md bg-black"
+                />
+              )}
+
+              {pendingPreview.kind === 'audio' && (
+                <div className="w-full space-y-2 text-center">
+                  <p className="text-xs font-bold text-slate-700 truncate">{pendingPreview.label}</p>
+                  <audio src={pendingPreview.previewUrl} controls className="w-full" />
+                </div>
+              )}
+
+              {pendingPreview.kind === 'file' && (
+                <div className="flex flex-col items-center gap-2 text-center p-3">
+                  <div className="w-14 h-14 rounded-2xl bg-sky-100 text-sky-700 flex items-center justify-center">
+                    <FileText className="w-8 h-8" />
+                  </div>
+                  <p className="text-xs font-bold text-slate-800 break-all">{pendingPreview.label}</p>
+                  {pendingPreview.file && (
+                    <p className="text-[11px] text-slate-500">
+                      {(pendingPreview.file.size / (1024 * 1024)).toFixed(2)} MB
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="p-3 bg-white border-t border-slate-200 flex items-center gap-2">
+              <button
+                type="button"
+                disabled={isUploading}
+                onClick={handleCancelPreview}
+                className="flex-1 py-2 rounded-full text-xs font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 cursor-pointer disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={isUploading}
+                onClick={handleConfirmSendPreview}
+                className="flex-1 py-2 rounded-full text-xs font-bold text-white bg-gradient-to-r from-[#0284c7] to-[#22c55e] shadow-md flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                {isUploading ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" /> Enviando...
+                  </>
+                ) : (
+                  <>
+                    <Send className="w-3.5 h-3.5" /> Enviar ahora
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
