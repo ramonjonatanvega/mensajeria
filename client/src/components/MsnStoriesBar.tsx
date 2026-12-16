@@ -18,6 +18,10 @@ interface MsnStoriesBarProps {
   currentUser: { username: string; email: string; avatar: string };
   stories: MsnStory[];
   onCreateStory: (data: { mediaUrl?: string; caption?: string; bgColor?: string }) => void;
+  hideStrip?: boolean;
+  externalCreatorMode?: 'text' | 'image' | null;
+  externalViewEmail?: string | null;
+  onExternalHandled?: () => void;
 }
 
 const STORY_BACKGROUNDS = [
@@ -28,7 +32,15 @@ const STORY_BACKGROUNDS = [
   'linear-gradient(135deg, #059669 0%, #84cc16 100%)'
 ];
 
-export function MsnStoriesBar({ currentUser, stories, onCreateStory }: MsnStoriesBarProps) {
+export function MsnStoriesBar({
+  currentUser,
+  stories,
+  onCreateStory,
+  hideStrip = false,
+  externalCreatorMode,
+  externalViewEmail,
+  onExternalHandled
+}: MsnStoriesBarProps) {
   const [showCreator, setShowCreator] = useState(false);
   const [creatorMode, setCreatorMode] = useState<'text' | 'image'>('text');
   const [caption, setCaption] = useState('');
@@ -43,14 +55,40 @@ export function MsnStoriesBar({ currentUser, stories, onCreateStory }: MsnStorie
 
   // Agrupar historias por usuario
   const groupedByUser = stories.reduce<Record<string, MsnStory[]>>((acc, s) => {
-    if (!acc[s.user_email]) acc[s.user_email] = [];
-    acc[s.user_email].push(s);
+    const key = s.user_email.toLowerCase();
+    if (!acc[key]) acc[key] = [];
+    acc[key].push(s);
     return acc;
   }, {});
 
   const userEmails = Object.keys(groupedByUser);
 
-  // Temporizador de 5 segundos por historia en el visor
+  // Abre el creador de estados cuando se pulsa desde la pestaña "Novedades"
+  useEffect(() => {
+    if (externalCreatorMode) {
+      setCreatorMode(externalCreatorMode);
+      setMediaUrl(undefined);
+      setShowCreator(true);
+      if (externalCreatorMode === 'image') {
+        setTimeout(() => fileInputRef.current?.click(), 80);
+      }
+      onExternalHandled?.();
+    }
+  }, [externalCreatorMode, onExternalHandled]);
+
+  // Abre el visor de historias a pantalla completa cuando se selecciona un contacto en "Novedades"
+  useEffect(() => {
+    if (externalViewEmail) {
+      const targetList = groupedByUser[externalViewEmail.toLowerCase()];
+      if (targetList && targetList.length > 0) {
+        setViewingUserStories(targetList);
+        setCurrentSlideIndex(0);
+      }
+      onExternalHandled?.();
+    }
+  }, [externalViewEmail, groupedByUser, onExternalHandled]);
+
+  // Temporizador automático de avance por cada historia en el visor
   useEffect(() => {
     if (!viewingUserStories) return;
     setProgress(0);
@@ -98,78 +136,79 @@ export function MsnStoriesBar({ currentUser, stories, onCreateStory }: MsnStorie
   };
 
   const renderMiniAvatar = (user: { username: string; avatar: string }) =>
-    user.avatar?.startsWith('data:image') ? (
+    user.avatar?.startsWith('data:image') || user.avatar?.startsWith('http') ? (
       <img src={user.avatar} alt={user.username} className="w-11 h-11 rounded-full object-cover" />
     ) : (
       <MsnAvatar name={user.username} className="w-11 h-11 rounded-full" />
     );
 
   const activeStory = viewingUserStories ? viewingUserStories[currentSlideIndex] : null;
+
   return (
     <>
-      {/* BARRA HORIZONTAL DE ESTADOS ESTILO WHATSAPP */}
-      <div className="px-2.5 py-2 bg-gradient-to-r from-sky-50 to-white border-b border-sky-200 flex items-center gap-3 overflow-x-auto">
-        {/* Botón "Mi estado" */}
-        <div className="flex flex-col items-center shrink-0">
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => {
-                const mine = groupedByUser[currentUser.email.toLowerCase()];
-                if (mine && mine.length > 0) {
-                  setViewingUserStories(mine);
-                  setCurrentSlideIndex(0);
-                } else {
-                  setCreatorMode('text');
-                  setMediaUrl(undefined);
-                  setShowCreator(true);
-                }
-              }}
-              className={`p-0.5 rounded-full cursor-pointer ${
-                groupedByUser[currentUser.email.toLowerCase()]
-                  ? 'bg-gradient-to-tr from-[#55c828] to-[#1c95d6]'
-                  : 'border border-sky-300'
-              }`}
-            >
-              <div className="bg-white p-0.5 rounded-full">{renderMiniAvatar(currentUser)}</div>
-            </button>
-            <button
-              type="button"
-              onClick={() => { setCreatorMode('text'); setMediaUrl(undefined); setShowCreator(true); }}
-              title="Añadir nuevo estado"
-              className="absolute -bottom-0.5 -right-0.5 w-5 h-5 rounded-full bg-[#55c828] text-white border-2 border-white flex items-center justify-center shadow cursor-pointer"
-            >
-              <Plus className="w-3 h-3 stroke-[3]" />
-            </button>
-          </div>
-          <span className="text-[10px] font-semibold text-sky-950 mt-1 max-w-[54px] truncate">Mi estado</span>
-        </div>
-
-        {/* Estados de los demás contactos */}
-        {userEmails
-          .filter((em) => em !== currentUser.email.toLowerCase())
-          .map((email) => {
-            const list = groupedByUser[email];
-            const first = list[0];
-            return (
+      {/* Barra horizontal superior (oculta cuando se usa la pestaña Novedades) */}
+      {!hideStrip && (
+        <div className="px-2.5 py-2 bg-gradient-to-r from-sky-50 to-white border-b border-sky-200 flex items-center gap-3 overflow-x-auto shrink-0">
+          <div className="flex flex-col items-center shrink-0">
+            <div className="relative">
               <button
-                key={email}
                 type="button"
-                onClick={() => { setViewingUserStories(list); setCurrentSlideIndex(0); }}
-                className="flex flex-col items-center shrink-0 cursor-pointer group"
+                onClick={() => {
+                  const mine = groupedByUser[currentUser.email.toLowerCase()];
+                  if (mine && mine.length > 0) {
+                    setViewingUserStories(mine);
+                    setCurrentSlideIndex(0);
+                  } else {
+                    setCreatorMode('text');
+                    setMediaUrl(undefined);
+                    setShowCreator(true);
+                  }
+                }}
+                className={`p-0.5 rounded-full cursor-pointer ${
+                  groupedByUser[currentUser.email.toLowerCase()]
+                    ? 'bg-gradient-to-tr from-[#55c828] to-[#1c95d6]'
+                    : 'border border-sky-300'
+                }`}
               >
-                <div className="p-0.5 rounded-full bg-gradient-to-tr from-[#55c828] via-emerald-400 to-[#1c95d6] group-hover:scale-105 transition-transform">
-                  <div className="bg-white p-0.5 rounded-full">
-                    {renderMiniAvatar({ username: first.username, avatar: first.avatar })}
-                  </div>
-                </div>
-                <span className="text-[10px] font-semibold text-gray-800 mt-1 max-w-[56px] truncate">
-                  {first.username}
-                </span>
+                <div className="bg-white p-0.5 rounded-full">{renderMiniAvatar(currentUser)}</div>
               </button>
-            );
-          })}
-      </div>
+              <button
+                type="button"
+                onClick={() => { setCreatorMode('text'); setMediaUrl(undefined); setShowCreator(true); }}
+                title="Añadir nuevo estado"
+                className="absolute -bottom-0.5 -right-0.5 w-5 h-5 rounded-full bg-[#55c828] text-white border-2 border-white flex items-center justify-center shadow cursor-pointer"
+              >
+                <Plus className="w-3 h-3 stroke-[3]" />
+              </button>
+            </div>
+            <span className="text-[10px] font-semibold text-sky-950 mt-1 max-w-[54px] truncate">Mi estado</span>
+          </div>
+
+          {userEmails
+            .filter((em) => em !== currentUser.email.toLowerCase())
+            .map((email) => {
+              const list = groupedByUser[email];
+              const first = list[0];
+              return (
+                <button
+                  key={email}
+                  type="button"
+                  onClick={() => { setViewingUserStories(list); setCurrentSlideIndex(0); }}
+                  className="flex flex-col items-center shrink-0 cursor-pointer group"
+                >
+                  <div className="p-0.5 rounded-full bg-gradient-to-tr from-[#55c828] via-emerald-400 to-[#1c95d6] group-hover:scale-105 transition-transform">
+                    <div className="bg-white p-0.5 rounded-full">
+                      {renderMiniAvatar({ username: first.username, avatar: first.avatar })}
+                    </div>
+                  </div>
+                  <span className="text-[10px] font-semibold text-gray-800 mt-1 max-w-[56px] truncate">
+                    {first.username}
+                  </span>
+                </button>
+              );
+            })}
+        </div>
+      )}
 
       {/* MODAL CREADOR DE ESTADOS (TEXTO O FOTO) */}
       {showCreator && (
@@ -304,16 +343,6 @@ export function MsnStoriesBar({ currentUser, stories, onCreateStory }: MsnStorie
               className="absolute inset-y-16 right-0 w-2/3 z-10 cursor-pointer"
             />
 
-            {/* Contenido del estado */}
-            <div className="flex-1 flex flex-col items-center justify-center p-4 text-center">
-              {activeStory.media_url ? (
-                <img src={activeStory.media_url} alt="Estado" className="max-h-[60dvh] rounded-xl object-contain" />
-              ) : (
-                <div className="text-2xl font-bold drop-shadow">
-                  <WhatsappEmojiText text={activeStory.caption} color="#ffffff" />
-                </div>
-              )}
-            </div>
             {/* Contenido del estado */}
             <div className="flex-1 flex flex-col items-center justify-center p-4 text-center">
               {activeStory.media_url ? (

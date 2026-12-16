@@ -3,7 +3,15 @@ import { io, Socket } from 'socket.io-client';
 import { check } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import { ChatPanel, type UserSession, type ChatMessage, type GroupRoom } from './components/ChatPanel';
+import {
+  ChatPanel,
+  type UserSession,
+  type ChatMessage,
+  type GroupRoom,
+  type CallLogEntry,
+  type StoryPrivacySettings,
+  type KovioChannel
+} from './components/ChatPanel';
 import { parseMsnEmoticons } from './utils/msnEmoticons';
 import { type MsnStory } from './components/MsnStoriesBar';
 import { KovioLogo, KovioLoadingAstronauts } from './components/KovioLogo';
@@ -11,7 +19,7 @@ import { getOrCreateE2EEKeys, encryptMessageE2EE, decryptMessageE2EE } from './u
 import { COUNTRY_DIAL_CODES } from './utils/countryCodes';
 import { User, Lock, Eye, EyeOff, Smartphone } from 'lucide-react';
 
-const APP_VERSION = '0.1.5';
+const APP_VERSION = '0.1.4';
 const RAILWAY_URL = ['https://', 'mensajeria-production-da783906', '.up.', 'railway.app'].join('');
 
 /**
@@ -76,16 +84,25 @@ function playMsnSound(type: 'nudge' | 'message' | 'login' | 'wink' | 'call') {
 }
 
 export default function App() {
-  // Estados principales de sesión, contactos, grupos y mensajería
+  // Estados principales de sesión, contactos, grupos, canales y mensajería
   const [socket, setSocket] = useState<Socket | null>(null);
   const [currentUser, setCurrentUser] = useState<Omit<UserSession, 'id'> | null>(null);
   const [users, setUsers] = useState<UserSession[]>([]);
   const [stories, setStories] = useState<MsnStory[]>([]);
+  const [channels, setChannels] = useState<KovioChannel[]>([]);
   const [selectedContact, setSelectedContact] = useState<UserSession | null>(null);
   const [groups, setGroups] = useState<GroupRoom[]>([]);
   const [selectedGroup, setSelectedGroup] = useState<GroupRoom | null>(null);
   const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({});
   const [inputText, setInputText] = useState('');
+
+  // Privacidad de estados sincronizada con el servidor
+  const [storyPrivacy, setStoryPrivacy] = useState<StoryPrivacySettings>({
+    mode: 'contacts',
+    excludedEmails: [],
+    includedEmails: [],
+    closeFriendsEmails: []
+  });
 
   // Estados de interactividad MSN (zumbidos, guiños, juegos y llamadas WebRTC)
   const [isNudging, setIsNudging] = useState(false);
@@ -94,6 +111,7 @@ export default function App() {
   const [activeGame, setActiveGame] = useState<{ opponentId: string; gameType: 'tictactoe' | 'checkers'; myTurn: boolean } | null>(null);
   const [incomingCall, setIncomingCall] = useState<{ fromId: string; senderName: string; offer: RTCSessionDescriptionInit; withVideo: boolean } | null>(null);
   const [activeCall, setActiveCall] = useState<{ opponentId: string; opponentName: string; isCaller: boolean; withVideo: boolean; offer?: RTCSessionDescriptionInit | null } | null>(null);
+  const [callHistory, setCallHistory] = useState<CallLogEntry[]>([]);
   const [typingUser, setTypingUser] = useState<string | null>(null);
   const [toastUser, setToastUser] = useState<UserSession | null>(null);
   const [androidUpdate, setAndroidUpdate] = useState<{ version: string; url: string } | null>(null);
@@ -117,6 +135,63 @@ export default function App() {
   const e2eeKeysRef = useRef<{ privateKey: CryptoKey; publicKeyJwk: string } | null>(null);
   const peerKeysRef = useRef<Record<string, string>>({});
   const usersRef = useRef<UserSession[]>([]);
+  const incomingCallRef = useRef<{ fromId: string; senderName: string; offer: RTCSessionDescriptionInit; withVideo: boolean } | null>(null);
+
+  useEffect(() => {
+    incomingCallRef.current = incomingCall;
+  }, [incomingCall]);
+
+  // Carga el historial de llamadas y privacidad local de estados para la cuenta activa
+  useEffect(() => {
+    if (!currentUser?.email) {
+      setCallHistory([]);
+      return;
+    }
+    try {
+      const savedCalls = localStorage.getItem(`kovio_call_history_${currentUser.email}`);
+      setCallHistory(savedCalls ? JSON.parse(savedCalls) : []);
+
+      const savedPrivacy = localStorage.getItem(`kovio_story_privacy_${currentUser.email}`);
+      if (savedPrivacy) {
+        const parsedPrivacy = JSON.parse(savedPrivacy) as StoryPrivacySettings;
+        setStoryPrivacy(parsedPrivacy);
+        socket?.emit('story:privacy_update', parsedPrivacy);
+      }
+    } catch {
+      setCallHistory([]);
+    }
+  }, [currentUser?.email, socket]);
+
+  /**
+   * Añade un registro al historial de llamadas (saliente, entrante o perdida) y lo persiste.
+   */
+  const appendCallLog = (entry: Omit<CallLogEntry, 'id' | 'timestamp'>) => {
+    const ownerEmail = currentUser?.email || (() => {
+      try {
+        return JSON.parse(localStorage.getItem('kovio_session_data') || '{}').email || '';
+      } catch {
+        return '';
+      }
+    })();
+
+    const now = new Date();
+    const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const dateStr = now.toLocaleDateString('es-ES', { day: 'numeric', month: 'short' });
+
+    const newItem: CallLogEntry = {
+      ...entry,
+      id: `call_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: `Hoy, ${timeStr} · ${dateStr}`
+    };
+
+    setCallHistory((prev) => {
+      const updated = [newItem, ...prev].slice(0, 60);
+      if (ownerEmail) {
+        localStorage.setItem(`kovio_call_history_${ownerEmail}`, JSON.stringify(updated));
+      }
+      return updated;
+    });
+  };
 
   /**
    * Comprueba si el remitente de un evento está en la lista de contactos bloqueados.
@@ -180,7 +255,7 @@ export default function App() {
   }, []);
   /**
    * Inicializa la conexión en tiempo real con el servidor en Railway mediante Socket.IO,
-   * restaura la sesión guardada en localStorage y escucha todos los eventos de mensajería.
+   * restaura la sesión guardada en localStorage y escucha todos los eventos.
    */
   useEffect(() => {
     const serverUrl = import.meta.env.VITE_SERVER_URL || RAILWAY_URL;
@@ -193,7 +268,6 @@ export default function App() {
     });
     setSocket(newSocket);
 
-    // Reautentica automáticamente usando el token JWT guardado en el dispositivo
     const authenticateFromStorage = (isReconnect = false) => {
       const saved = localStorage.getItem('kovio_session_data');
       localStorage.removeItem('msn_remembered_user');
@@ -220,7 +294,6 @@ export default function App() {
       }
     };
 
-    // Genera o recupera el par de claves criptográficas E2EE antes de autenticar
     getOrCreateE2EEKeys().then((keys) => {
       e2eeKeysRef.current = keys;
       if (newSocket.connected) {
@@ -234,7 +307,6 @@ export default function App() {
       }
     });
 
-    // Reconecta el socket automáticamente al volver a abrir la app desde segundo plano en móvil
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         if (!newSocket.connected) {
@@ -298,7 +370,6 @@ export default function App() {
       setLoginError(msg);
     });
 
-    // Actualiza la lista global de contactos y marca como "Entregado" (2 checks) si alguien pasa de offline a online
     newSocket.on('users:update', (u: UserSession[]) => {
       const prevUsers = usersRef.current;
       usersRef.current = u;
@@ -307,7 +378,6 @@ export default function App() {
         const maybeKey = (item as UserSession & { publicKey?: string }).publicKey;
         if (maybeKey) peerKeysRef.current[item.id] = maybeKey;
 
-        // Si el contacto acaba de conectarse (antes estaba offline o tenía otro ID), marcamos sus mensajes pendientes como entregados
         const prevMatch = prevUsers.find((p) => p.email === item.email);
         if (item.status !== 'offline' && prevMatch && (prevMatch.status === 'offline' || prevMatch.id !== item.id)) {
           setMessages((prevMsgs) => {
@@ -348,6 +418,14 @@ export default function App() {
 
     newSocket.on('stories:update', (list: MsnStory[]) => setStories(list));
 
+    newSocket.on('story:privacy_state', (serverRule: StoryPrivacySettings | null) => {
+      if (serverRule) {
+        setStoryPrivacy(serverRule);
+      }
+    });
+
+    newSocket.on('channels:update', (list: KovioChannel[]) => setChannels(list));
+
     newSocket.on('user:signin_toast', (u: UserSession) => {
       if (isContactBlocked(u.id)) return;
       playMsnSound('login');
@@ -355,7 +433,6 @@ export default function App() {
       setTimeout(() => setToastUser(null), 4000);
     });
 
-    // Descifra y carga el historial preservando estados de entrega, reproducción y textos ya descifrados
     newSocket.on('chat:history', async (data: { contactId: string; messages: ChatMessage[] }) => {
       const peerPub = peerKeysRef.current[data.contactId];
       const privKey = e2eeKeysRef.current?.privateKey || null;
@@ -390,7 +467,6 @@ export default function App() {
       });
     });
 
-    // Recibe un mensaje nuevo en tiempo real y lo descifra si viene cifrado E2EE
     newSocket.on('chat:message', async (msg: ChatMessage & { senderPublicKey?: string }) => {
       if (isContactBlocked(msg.fromId)) return;
       playMsnSound('message');
@@ -403,7 +479,6 @@ export default function App() {
       setMessages((p) => ({ ...p, [msg.fromId]: [...(p[msg.fromId] || []), { ...msg, text: plainText }] }));
     });
 
-    // Confirmación del servidor: pasa de 1 check (Enviado) a 2 checks (Entregado) cuando el contacto está en línea
     newSocket.on('chat:delivered', (d: { toId: string; toEmail?: string; clientMsgId?: string; isDelivered: boolean }) => {
       if (!d.isDelivered) return;
       setMessages((prev) => {
@@ -425,7 +500,6 @@ export default function App() {
       });
     });
 
-    // Marca la nota de voz exacta como "Reproducido" (2 checks azules) en tiempo real
     newSocket.on('chat:audio_played', (d: { fromId: string; fromEmail?: string; clientMsgId?: string; mediaUrl?: string; timestamp?: string }) => {
       setMessages((prev) => {
         const targetContact = d.fromEmail
@@ -507,6 +581,21 @@ export default function App() {
       });
     });
 
+    newSocket.on('call:end', (d: { fromId?: string }) => {
+      const pending = incomingCallRef.current;
+      if (pending && (!d?.fromId || d.fromId === pending.fromId)) {
+        const callerInfo = usersRef.current.find((u) => u.id === pending.fromId);
+        appendCallLog({
+          contactEmail: callerInfo?.email || pending.fromId,
+          contactName: callerInfo?.username || pending.senderName,
+          contactAvatar: callerInfo?.avatar || pending.senderName,
+          direction: 'missed',
+          withVideo: pending.withVideo
+        });
+        setIncomingCall(null);
+      }
+    });
+
     newSocket.on('group:joined', (group: GroupRoom) => {
       playMsnSound('login');
       setGroups((prev) => (prev.some((g) => g.id === group.id) ? prev : [...prev, group]));
@@ -525,9 +614,6 @@ export default function App() {
     };
   }, []);
 
-  /**
-   * Selecciona un contacto y solicita su historial de mensajes al servidor.
-   */
   const handleSelectContact = (contact: UserSession | null, activeSock: Socket | null = socket) => {
     setSelectedContact(contact);
     if (contact && activeSock) {
@@ -537,9 +623,6 @@ export default function App() {
 
   const isPhoneInput = /^\+?\d[\d\s-]{2,18}$/.test(email.trim());
 
-  /**
-   * Formatea el identificador final añadiendo el prefijo internacional si es teléfono.
-   */
   const getFullPhoneOrEmail = () => {
     const raw = email.trim();
     if (!isPhoneInput) return raw;
@@ -547,9 +630,6 @@ export default function App() {
     return digits.startsWith('+') ? digits : `${dialCode}${digits}`;
   };
 
-  /**
-   * Solicita el envío de un código de verificación de 6 dígitos por correo o SMS.
-   */
   const handleSendVerificationCode = async () => {
     if (!email.trim()) {
       setLoginError('Escribe primero tu correo electrónico o teléfono.');
@@ -587,9 +667,6 @@ export default function App() {
     }
   };
 
-  /**
-   * Valida los datos del formulario y envía la petición de inicio de sesión o registro.
-   */
   const handleLogin = (e: React.FormEvent) => {
     e.preventDefault();
     if (!socket) return;
@@ -631,10 +708,6 @@ export default function App() {
     });
   };
 
-  /**
-   * Convierte emoticonos clásicos, genera un ID único (clientMsgId) para rastrear
-   * entrega (1 check / 2 checks) y reproducción en tiempo real, y envía el mensaje.
-   */
   const handleSendMessage = async (payload: { text?: string; mediaUrl?: string; mediaType?: 'image' | 'drawing' | 'audio' | 'video' | 'file'; fileName?: string; color?: string }) => {
     const targetId = selectedGroup ? selectedGroup.id : selectedContact?.id;
     if (!targetId || !socket || !currentUser) return;
@@ -678,9 +751,6 @@ export default function App() {
     setMessages((p) => ({ ...p, [targetId]: [...(p[targetId] || []), myMsg] }));
   };
 
-  /**
-   * Envía un zumbido clásico al contacto seleccionado y hace vibrar la ventana local.
-   */
   const handleSendNudge = () => {
     if (!selectedContact || !socket || !currentUser) return;
     socket.emit('chat:nudge', { to: selectedContact.id });
@@ -693,9 +763,6 @@ export default function App() {
     }));
   };
 
-  /**
-   * Envía un guiño animado a pantalla completa al contacto seleccionado.
-   */
   const handleSendWink = (winkEmoji: string, winkName: string) => {
     if (!selectedContact || !socket || !currentUser) return;
     socket.emit('chat:wink', { to: selectedContact.id, winkEmoji, winkName });
@@ -1142,7 +1209,17 @@ export default function App() {
         currentUser={currentUser}
         otherUsers={visibleUsers}
         stories={stories}
-        onCreateStory={(data) => socket?.emit('story:create', data)}
+        storyPrivacy={storyPrivacy}
+        onUpdateStoryPrivacy={(nextRule) => {
+          setStoryPrivacy(nextRule);
+          localStorage.setItem(`kovio_story_privacy_${currentUser.email}`, JSON.stringify(nextRule));
+          socket?.emit('story:privacy_update', nextRule);
+        }}
+        onCreateStory={(data) => socket?.emit('story:create', { ...data, privacy: storyPrivacy })}
+        channels={channels}
+        onCreateChannel={(name, description) => socket?.emit('channel:create', { name, description })}
+        onFollowChannel={(channelId) => socket?.emit('channel:follow', { channelId })}
+        onPostChannel={(channelId, text, mediaUrl) => socket?.emit('channel:post', { channelId, text, mediaUrl })}
         selectedContact={selectedContact}
         setSelectedContact={(c) => handleSelectContact(c)}
         groups={groups}
@@ -1182,17 +1259,75 @@ export default function App() {
         onDeclineGame={() => setGameInvite(null)}
         incomingCall={incomingCall}
         activeCall={activeCall}
+        callHistory={callHistory}
+        onClearCallHistory={() => {
+          setCallHistory([]);
+          if (currentUser?.email) {
+            localStorage.removeItem(`kovio_call_history_${currentUser.email}`);
+          }
+        }}
+        onCallFromHistory={(entry) => {
+          const target = users.find((u) => u.email === entry.contactEmail);
+          if (!target) {
+            alert(`El usuario ${entry.contactName} no está disponible en este momento.`);
+            return;
+          }
+          if (target.status === 'offline') {
+            alert(`${target.username} está sin conexión en este momento.`);
+            return;
+          }
+          setSelectedGroup(null);
+          handleSelectContact(target);
+          appendCallLog({
+            contactEmail: target.email,
+            contactName: target.username,
+            contactAvatar: target.avatar,
+            direction: 'outgoing',
+            withVideo: entry.withVideo
+          });
+          setActiveCall({
+            opponentId: target.id,
+            opponentName: target.username,
+            isCaller: true,
+            withVideo: entry.withVideo
+          });
+        }}
         onStartCall={(withVideo) => {
           if (!selectedContact) return;
+          appendCallLog({
+            contactEmail: selectedContact.email,
+            contactName: selectedContact.username,
+            contactAvatar: selectedContact.avatar,
+            direction: 'outgoing',
+            withVideo
+          });
           setActiveCall({ opponentId: selectedContact.id, opponentName: selectedContact.username, isCaller: true, withVideo });
         }}
         onAcceptCall={() => {
           if (!incomingCall) return;
+          const callerInfo = users.find((u) => u.id === incomingCall.fromId);
+          appendCallLog({
+            contactEmail: callerInfo?.email || incomingCall.fromId,
+            contactName: callerInfo?.username || incomingCall.senderName,
+            contactAvatar: callerInfo?.avatar || incomingCall.senderName,
+            direction: 'incoming',
+            withVideo: incomingCall.withVideo
+          });
           setActiveCall({ opponentId: incomingCall.fromId, opponentName: incomingCall.senderName, isCaller: false, withVideo: incomingCall.withVideo, offer: incomingCall.offer });
           setIncomingCall(null);
         }}
         onDeclineCall={() => {
-          if (incomingCall) socket?.emit('call:end', { to: incomingCall.fromId });
+          if (incomingCall) {
+            const callerInfo = users.find((u) => u.id === incomingCall.fromId);
+            appendCallLog({
+              contactEmail: callerInfo?.email || incomingCall.fromId,
+              contactName: callerInfo?.username || incomingCall.senderName,
+              contactAvatar: callerInfo?.avatar || incomingCall.senderName,
+              direction: 'missed',
+              withVideo: incomingCall.withVideo
+            });
+            socket?.emit('call:end', { to: incomingCall.fromId });
+          }
           setIncomingCall(null);
         }}
         onEndCall={() => setActiveCall(null)}

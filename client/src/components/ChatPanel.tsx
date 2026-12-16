@@ -13,10 +13,11 @@ import { MsnStoriesBar, type MsnStory } from './MsnStoriesBar';
 import {
   Send, LogOut, ArrowLeft, Music, Camera, Search, UserPlus,
   ChevronDown, ChevronRight, MessageSquare, Phone, Video,
-  Palette, List, Mail, Pencil, X, Ban, UserCheck, Mic, Check, CheckCheck
+  Palette, List, Mail, Pencil, X, Ban, UserCheck, Mic, Check, CheckCheck,
+  PhoneIncoming, PhoneOutgoing, PhoneMissed, Trash2, Lock, Sparkles,
+  Plus, Users, UserX, Heart, Radio, Image as ImageIcon
 } from 'lucide-react';
 
-// Puente nativo opcional para leer contactos del teléfono cuando se ejecuta en Android WebView
 declare global {
   interface Window {
     KovioContacts?: {
@@ -39,6 +40,42 @@ export interface GroupRoom {
   id: string;
   name: string;
   members: string[];
+}
+
+export interface CallLogEntry {
+  id: string;
+  contactEmail: string;
+  contactName: string;
+  contactAvatar: string;
+  direction: 'incoming' | 'outgoing' | 'missed';
+  withVideo: boolean;
+  timestamp: string;
+}
+
+export interface StoryPrivacySettings {
+  mode: 'contacts' | 'except' | 'only' | 'close_friends';
+  excludedEmails: string[];
+  includedEmails: string[];
+  closeFriendsEmails: string[];
+}
+
+export interface ChannelPost {
+  id: string;
+  authorName: string;
+  text: string;
+  mediaUrl?: string;
+  timestamp: string;
+}
+
+export interface KovioChannel {
+  id: string;
+  name: string;
+  description: string;
+  ownerEmail: string;
+  ownerName: string;
+  followers: string[];
+  posts: ChannelPost[];
+  gradient: string;
 }
 
 export interface ChatMessage {
@@ -75,7 +112,13 @@ interface ChatPanelProps {
   currentUser: Omit<UserSession, 'id'>;
   otherUsers: UserSession[];
   stories: MsnStory[];
+  storyPrivacy: StoryPrivacySettings;
+  onUpdateStoryPrivacy: (rule: StoryPrivacySettings) => void;
   onCreateStory: (data: { mediaUrl?: string; caption?: string; bgColor?: string }) => void;
+  channels: KovioChannel[];
+  onCreateChannel: (name: string, description: string) => void;
+  onFollowChannel: (channelId: string) => void;
+  onPostChannel: (channelId: string, text?: string, mediaUrl?: string) => void;
   selectedContact: UserSession | null;
   setSelectedContact: (user: UserSession | null) => void;
   groups: GroupRoom[];
@@ -98,6 +141,9 @@ interface ChatPanelProps {
   onDeclineGame: () => void;
   incomingCall: { fromId: string; senderName: string; offer: RTCSessionDescriptionInit; withVideo: boolean } | null;
   activeCall: { opponentId: string; opponentName: string; isCaller: boolean; withVideo: boolean; offer?: RTCSessionDescriptionInit | null } | null;
+  callHistory: CallLogEntry[];
+  onClearCallHistory: () => void;
+  onCallFromHistory: (entry: CallLogEntry) => void;
   onStartCall: (withVideo: boolean) => void;
   onAcceptCall: () => void;
   onDeclineCall: () => void;
@@ -112,10 +158,7 @@ interface ChatPanelProps {
 /**
  * Burbuja de nota de voz estilo Kovio+ / WhatsApp:
  * - Fondo celeste uniforme sin recuadros grises.
- * - Impide la descarga del audio (controlsList="nodownload" + bloqueo de clic derecho).
- * - Incluye botón rápido de velocidad (1x -> 1.5x -> 2x) estilo WhatsApp.
- * - Muestra 1 check (Enviado si estaba desconectado), 2 checks grises (Entregado)
- *   y 2 checks azules (Reproducido) en tiempo real.
+ * - Impide la descarga del audio y añade botón rápido de velocidad (1x / 1.5x / 2x).
  */
 function KovioAudioBubble({
   msg,
@@ -161,7 +204,6 @@ function KovioAudioBubble({
           }}
           onPlay={(e) => {
             if (audioRef.current) audioRef.current.playbackRate = speed;
-            // Notifica en tiempo real al emisor la primera vez que se escucha el audio
             if (msg.fromId !== 'me' && socket && selectedContact && !e.currentTarget.dataset.reportedPlayed) {
               e.currentTarget.dataset.reportedPlayed = 'true';
               socket.emit('chat:audio_played', {
@@ -176,7 +218,6 @@ function KovioAudioBubble({
           className="kovio-audio-player h-8 w-44 sm:w-52 bg-transparent focus:outline-none"
         />
 
-        {/* Botón píldora de velocidad estilo WhatsApp (1x / 1.5x / 2x) */}
         <button
           type="button"
           onClick={cyclePlaybackSpeed}
@@ -187,7 +228,6 @@ function KovioAudioBubble({
         </button>
       </div>
 
-      {/* Estado de entrega y reproducción estilo WhatsApp para mis notas de voz */}
       {msg.fromId === 'me' && (
         <div className="flex items-center justify-end gap-1 text-[10px] font-bold pr-1 -mt-0.5">
           {msg.isPlayed ? (
@@ -209,10 +249,6 @@ function KovioAudioBubble({
   );
 }
 
-/**
- * Dibuja el avatar estilo robot/astronauta clásico de Kovio+
- * cuando el usuario no tiene una imagen personalizada cargada.
- */
 function KovioBotAvatar({ name, className }: { name: string; className: string }) {
   const isGreen = name.length % 2 === 0;
   const gradId = `botGrad_${isGreen ? 'G' : 'B'}_${name.replace(/\W/g, '') || 'default'}`;
@@ -244,14 +280,42 @@ function KovioBotAvatar({ name, className }: { name: string; className: string }
 
 export function ChatPanel(props: ChatPanelProps) {
   const {
-    socket, currentUser, otherUsers, stories, onCreateStory,
+    socket, currentUser, otherUsers, stories, storyPrivacy, onUpdateStoryPrivacy, onCreateStory,
+    channels, onCreateChannel, onFollowChannel, onPostChannel,
     selectedContact, setSelectedContact, groups, selectedGroup, setSelectedGroup,
     onCreateGroup, onDeleteGroup, messages, inputText, setInputText,
     onUpdateProfile, onSendMessage, onSendNudge, onSendWink, onInviteGame,
     activeGame, onCloseGame, gameInvite, onAcceptGame, onDeclineGame,
-    incomingCall, activeCall, onStartCall, onAcceptCall, onDeclineCall,
+    incomingCall, activeCall, callHistory, onClearCallHistory, onCallFromHistory,
+    onStartCall, onAcceptCall, onDeclineCall,
     onEndCall, onTyping, typingUser, isNudging, activeWink, toastUser
   } = props;
+
+  // Pestaña activa: Chats | Novedades | Llamadas
+  const [sidebarTab, setSidebarTab] = useState<'chats' | 'updates' | 'calls'>('chats');
+  const [seenMissedCount, setSeenMissedCount] = useState(0);
+
+  // Control remoto para abrir creador o visor de estados desde "Novedades"
+  const [externalCreatorMode, setExternalCreatorMode] = useState<'text' | 'image' | null>(null);
+  const [externalViewEmail, setExternalViewEmail] = useState<string | null>(null);
+
+  // Modal de Privacidad de estados (candado 🔒)
+  const [showStoryPrivacyModal, setShowStoryPrivacyModal] = useState(false);
+  const [editingPrivacyList, setEditingPrivacyList] = useState<'except' | 'only' | 'close_friends' | null>(null);
+  const [privacySearch, setPrivacySearch] = useState('');
+
+  // Estados de Canales reales (canal abierto a la derecha, modal crear canal y entrada de publicación)
+  const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
+  const [showCreateChannelModal, setShowCreateChannelModal] = useState(false);
+  const [newChannelName, setNewChannelName] = useState('');
+  const [newChannelDesc, setNewChannelDesc] = useState('');
+  const [channelPostText, setChannelPostText] = useState('');
+  const channelPhotoInputRef = useRef<HTMLInputElement>(null);
+
+  const selectedChannel = useMemo(
+    () => channels.find((c) => c.id === selectedChannelId) || null,
+    [channels, selectedChannelId]
+  );
 
   // Estados de interfaz visual (paneles, temas, filtros y vista compacta)
   const [showDrawing, setShowDrawing] = useState(false);
@@ -266,7 +330,18 @@ export function ChatPanel(props: ChatPanelProps) {
   const avatarInputRef = useRef<HTMLInputElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  // Estados persistentes de contactos guardados y usuarios bloqueados en localStorage
+  const totalMissedCalls = useMemo(
+    () => callHistory.filter((c) => c.direction === 'missed').length,
+    [callHistory]
+  );
+  const unseenMissedCalls = sidebarTab === 'calls' ? 0 : Math.max(0, totalMissedCalls - seenMissedCount);
+
+  useEffect(() => {
+    if (sidebarTab === 'calls') {
+      setSeenMissedCount(totalMissedCalls);
+    }
+  }, [sidebarTab, totalMissedCalls]);
+
   const [phoneBookNumbers, setPhoneBookNumbers] = useState<string[]>([]);
   const [savedContacts, setSavedContacts] = useState<string[]>(() => {
     try {
@@ -283,10 +358,6 @@ export function ChatPanel(props: ChatPanelProps) {
     }
   });
 
-  /**
-   * Lee los números de teléfono de la agenda nativa si la aplicación
-   * corre dentro del contenedor Android WebView.
-   */
   useEffect(() => {
     const loadPhoneContacts = () => {
       try {
@@ -300,7 +371,7 @@ export function ChatPanel(props: ChatPanelProps) {
           }
         }
       } catch {
-        // Ignorar en navegadores web estándar
+        // Ignorar fuera de Android WebView
       }
     };
     loadPhoneContacts();
@@ -308,10 +379,6 @@ export function ChatPanel(props: ChatPanelProps) {
     return () => clearTimeout(timer);
   }, []);
 
-  /**
-   * Guarda un contacto en la lista local tras iniciar conversación
-   * para mantenerlo visible en "Mis Contactos".
-   */
   const saveContactToBook = (identifier: string) => {
     if (!identifier) return;
     setSavedContacts((prev) => {
@@ -322,9 +389,6 @@ export function ChatPanel(props: ChatPanelProps) {
     });
   };
 
-  /**
-   * Bloquea o desbloquea a un usuario y persiste el cambio en localStorage.
-   */
   const toggleBlockContact = (identifier: string) => {
     if (!identifier) return;
     setBlockedUsers((prev) => {
@@ -335,19 +399,13 @@ export function ChatPanel(props: ChatPanelProps) {
     });
   };
 
-  const activeTargetId = selectedGroup ? selectedGroup.id : selectedContact?.id;
+  const activeTargetId = selectedChannel ? selectedChannel.id : selectedGroup ? selectedGroup.id : selectedContact?.id;
   const isSelectedContactBlocked = selectedContact ? blockedUsers.includes(selectedContact.email) : false;
 
-  /**
-   * Desplaza automáticamente la vista hacia el último mensaje de la conversación.
-   */
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, activeTargetId]);
+  }, [messages, activeTargetId, selectedChannel?.posts.length]);
 
-  /**
-   * Lee la imagen seleccionada como DataURL y actualiza el avatar del usuario.
-   */
   const handleAvatarUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -357,9 +415,6 @@ export function ChatPanel(props: ChatPanelProps) {
     e.target.value = '';
   };
 
-  /**
-   * Muestra la foto de perfil subida o el avatar robot por defecto.
-   */
   const renderAvatar = (user: { username: string; avatar: string }, sizeClass: string) =>
     user.avatar?.startsWith('data:image') || user.avatar?.startsWith('http') ? (
       <img src={user.avatar} alt={user.username} className={`${sizeClass} rounded-md object-cover`} />
@@ -367,9 +422,6 @@ export function ChatPanel(props: ChatPanelProps) {
       <KovioBotAvatar name={user.username} className={sizeClass} />
     );
 
-  /**
-   * Cambia cíclicamente entre los temas de color de la cabecera.
-   */
   const cycleTheme = () => {
     const order: Array<'msn-theme-sky' | 'msn-theme-emerald' | 'msn-theme-sunset' | 'msn-theme-night'> = [
       'msn-theme-sky', 'msn-theme-emerald', 'msn-theme-sunset', 'msn-theme-night'
@@ -377,10 +429,6 @@ export function ChatPanel(props: ChatPanelProps) {
     setSceneTheme(order[(order.indexOf(sceneTheme) + 1) % order.length]);
   };
 
-  /**
-   * Filtra los contactos que pertenecen a la agenda guardada, tienen historial
-   * o coinciden con teléfonos del móvil.
-   */
   const agendaUsers = useMemo(() => {
     return otherUsers.filter((u) => {
       if (savedContacts.includes(u.email)) return true;
@@ -391,9 +439,6 @@ export function ChatPanel(props: ChatPanelProps) {
     });
   }, [otherUsers, savedContacts, phoneBookNumbers, messages]);
 
-  /**
-   * Devuelve los contactos filtrados por el cuadro de búsqueda o los de la agenda.
-   */
   const filteredUsers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return agendaUsers;
@@ -401,6 +446,40 @@ export function ChatPanel(props: ChatPanelProps) {
       (u) => u.username.toLowerCase().includes(q) || u.email.toLowerCase().includes(q)
     );
   }, [searchQuery, agendaUsers, otherUsers]);
+
+  const filteredCalls = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return callHistory;
+    return callHistory.filter(
+      (c) => c.contactName.toLowerCase().includes(q) || c.contactEmail.toLowerCase().includes(q)
+    );
+  }, [searchQuery, callHistory]);
+
+  // Estados de otros contactos (nunca duplica el propio estado del usuario conectado)
+  const recentContactStories = useMemo(() => {
+    const myEmail = currentUser.email.trim().toLowerCase();
+    const myNick = currentUser.username.trim().toLowerCase();
+    const map = new Map<string, MsnStory[]>();
+
+    stories.forEach((s) => {
+      const em = (s.user_email || '').trim().toLowerCase();
+      const nick = (s.username || '').trim().toLowerCase();
+      if (em === myEmail || nick === myNick) return;
+      if (blockedUsers.includes(s.user_email)) return;
+      if (!map.has(em)) map.set(em, []);
+      map.get(em)!.push(s);
+    });
+
+    const list = Array.from(map.values());
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter((arr) => arr[0].username.toLowerCase().includes(q));
+  }, [stories, currentUser.email, currentUser.username, blockedUsers, searchQuery]);
+
+  const myOwnStories = useMemo(() => {
+    const myEmail = currentUser.email.trim().toLowerCase();
+    return stories.filter((s) => (s.user_email || '').trim().toLowerCase() === myEmail);
+  }, [stories, currentUser.email]);
   return (
     <div className={`w-full h-full min-h-0 flex-1 flex flex-col md:flex-row p-1 md:p-3 gap-2 md:gap-3 max-w-6xl mx-auto overflow-hidden ${isNudging ? 'animate-nudge' : ''}`}>
       {/* Reglas CSS locales para eliminar el recuadro gris nativo del reproductor <audio> en Chrome/Edge/Safari */}
@@ -415,7 +494,7 @@ export function ChatPanel(props: ChatPanelProps) {
         }
       `}</style>
 
-      {/* Columna Izquierda: Perfil del usuario, historias, buscador y lista de contactos */}
+      {/* Columna Izquierda: Perfil del usuario, pestañas Chats/Novedades/Llamadas y contenido */}
       <div className={`${activeTargetId ? 'hidden md:flex' : 'flex flex-1 h-full min-h-0 md:flex-none'} w-full md:w-80 bg-white/95 backdrop-blur-md rounded-2xl md:rounded-xl shadow-xl border border-white/80 flex-col overflow-hidden`}>
         {/* Cabecera superior con datos del usuario conectado */}
         <div className={`${sceneTheme} p-3 text-white border-b border-sky-700/40 transition-colors duration-300 shrink-0`}>
@@ -537,21 +616,84 @@ export function ChatPanel(props: ChatPanelProps) {
           </div>
         </div>
 
-        {/* Barra de Historias (Estados 24h) */}
+        {/* Creador y Visor de estados (sin la tira horizontal redundante arriba) */}
         <MsnStoriesBar
+          hideStrip={true}
           currentUser={currentUser}
           stories={stories}
           onCreateStory={onCreateStory}
+          externalCreatorMode={externalCreatorMode}
+          externalViewEmail={externalViewEmail}
+          onExternalHandled={() => {
+            setExternalCreatorMode(null);
+            setExternalViewEmail(null);
+          }}
         />
 
-        {/* Buscador de contactos */}
+        {/* Selector de 3 pestañas estilo WhatsApp + Kovio+: Chats | Novedades | Llamadas */}
+        <div className="grid grid-cols-3 bg-gradient-to-r from-[#e0f2fe] via-[#f0f9ff] to-[#dcfce7] border-b border-sky-200 p-1 gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => setSidebarTab('chats')}
+            className={`py-1.5 px-1.5 rounded-xl text-[11px] font-extrabold flex items-center justify-center gap-1 transition cursor-pointer ${
+              sidebarTab === 'chats'
+                ? 'bg-white text-[#0369a1] shadow-sm border border-sky-200'
+                : 'text-slate-600 hover:bg-white/50'
+            }`}
+          >
+            <MessageSquare className="w-3.5 h-3.5 text-[#0ea5e9] shrink-0" />
+            <span>Chats</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSidebarTab('updates')}
+            className={`py-1.5 px-1.5 rounded-xl text-[11px] font-extrabold flex items-center justify-center gap-1 transition cursor-pointer relative ${
+              sidebarTab === 'updates'
+                ? 'bg-white text-[#0369a1] shadow-sm border border-sky-200'
+                : 'text-slate-600 hover:bg-white/50'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5 text-[#10b981] shrink-0" />
+            <span>Novedades</span>
+            {recentContactStories.length > 0 && sidebarTab !== 'updates' && (
+              <span className="w-2 h-2 rounded-full bg-[#22c55e] shadow-[0_0_5px_#22c55e] shrink-0" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSidebarTab('calls')}
+            className={`py-1.5 px-1.5 rounded-xl text-[11px] font-extrabold flex items-center justify-center gap-1 transition cursor-pointer relative ${
+              sidebarTab === 'calls'
+                ? 'bg-white text-[#047857] shadow-sm border border-emerald-200'
+                : 'text-slate-600 hover:bg-white/50'
+            }`}
+          >
+            <Phone className="w-3.5 h-3.5 text-[#22c55e] shrink-0" />
+            <span>Llamadas</span>
+            {unseenMissedCalls > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-red-500 text-white text-[9px] font-black shadow-xs animate-pulse">
+                {unseenMissedCalls}
+              </span>
+            )}
+          </button>
+        </div>
+
+        {/* Buscador contextual */}
         <div className="p-2 bg-sky-50 border-b border-sky-200 flex items-center gap-1.5 shrink-0">
           <Search className="w-3.5 h-3.5 text-sky-600 ml-1" />
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Buscar contacto por nombre, correo o teléfono..."
+            placeholder={
+              sidebarTab === 'calls'
+                ? 'Buscar en el historial de llamadas...'
+                : sidebarTab === 'updates'
+                ? 'Buscar estados o canales...'
+                : 'Buscar contacto por nombre, correo o teléfono...'
+            }
             className="w-full text-xs bg-white px-2 py-1 rounded border border-sky-200 focus:outline-none focus:border-sky-400"
           />
           {searchQuery && (
@@ -561,106 +703,434 @@ export function ChatPanel(props: ChatPanelProps) {
           )}
         </div>
 
-        {/* Carpetas desplegables de Salas Grupales y Contactos */}
-        <div className="p-2.5 flex-1 min-h-0 overflow-y-auto space-y-2">
-          {groups.length > 0 && (
-            <div>
-              <button type="button" onClick={() => setOpenFolders((f) => ({ ...f, groups: !f.groups }))} className="flex items-center gap-1 text-xs font-bold text-sky-900 mb-1 cursor-pointer">
-                {openFolders.groups ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-                <span>Salas Grupales ({groups.length})</span>
+        {/* ===================================================================== */}
+        {/* PESTAÑA 2: NOVEDADES (ESTADOS + CANDADO PRIVACIDAD + CANALES REALES)  */}
+        {/* ===================================================================== */}
+        {sidebarTab === 'updates' ? (
+          <div className="p-3 flex-1 min-h-0 overflow-y-auto space-y-3 bg-gradient-to-b from-[#f4fbff] via-white to-[#f0fdf4] relative">
+            {/* Cabecera Novedades + Candado 🔒 de Privacidad */}
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-black text-sky-950 tracking-tight">Novedades</h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingPrivacyList(null);
+                  setShowStoryPrivacyModal(true);
+                }}
+                title="Privacidad de estados"
+                className="p-1.5 rounded-full bg-white hover:bg-sky-100 text-[#0284c7] border border-sky-200 shadow-2xs cursor-pointer transition flex items-center gap-1 text-[11px] font-bold"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span className="text-[10px]">Privacidad</span>
               </button>
-              {openFolders.groups && groups.map((g) => (
-                <div
-                  key={g.id}
-                  onClick={() => { setSelectedContact(null); setSelectedGroup(g); }}
-                  className={`group w-full flex items-center gap-2 p-2 rounded-lg text-left mb-1 cursor-pointer transition ${selectedGroup?.id === g.id ? 'bg-sky-100 border border-sky-300' : 'hover:bg-sky-50'}`}
+            </div>
+
+            {/* Bloque Estados: "Añadir estado / ¿Cómo te sientes?" */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-extrabold text-sky-900">Estados</span>
+                <span className="text-[10px] font-semibold text-slate-400">
+                  {storyPrivacy.mode === 'contacts'
+                    ? 'Mis contactos'
+                    : storyPrivacy.mode === 'except'
+                    ? `${storyPrivacy.excludedEmails.length} excluidos`
+                    : storyPrivacy.mode === 'only'
+                    ? `${storyPrivacy.includedEmails.length} incluidos`
+                    : `Mejores amigos (${storyPrivacy.closeFriendsEmails.length})`}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2.5 p-2 rounded-2xl bg-white/95 border border-sky-100 shadow-2xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (myOwnStories.length > 0) {
+                      setExternalViewEmail(currentUser.email);
+                    } else {
+                      setExternalCreatorMode('text');
+                    }
+                  }}
+                  title={myOwnStories.length > 0 ? 'Ver mis estados publicados' : 'Publicar mi primer estado'}
+                  className="relative shrink-0 cursor-pointer"
                 >
-                  <div className="p-1.5 rounded-lg bg-gradient-to-br from-sky-500 to-emerald-500 text-white shadow-xs">
-                    <MessageSquare className="w-4 h-4" />
+                  <div className={`p-0.5 rounded-full ${myOwnStories.length > 0 ? 'bg-gradient-to-tr from-[#22c55e] to-[#0ea5e9]' : 'border border-sky-200'}`}>
+                    <div className="bg-white p-0.5 rounded-full">
+                      {renderAvatar(currentUser, 'w-10 h-10 rounded-full')}
+                    </div>
                   </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-bold text-sky-950 truncate">{g.name}</div>
-                    <div className="text-[11px] text-gray-500 truncate">{g.members.join(', ')}</div>
-                  </div>
-                  <button
-                    type="button"
+                  <span
                     onClick={(e) => {
                       e.stopPropagation();
-                      if (window.confirm(`¿Eliminar o salir de la sala "${g.name}"?`)) {
-                        onDeleteGroup(g.id);
-                      }
+                      setExternalCreatorMode('text');
                     }}
-                    title="Eliminar sala grupal"
-                    className="opacity-0 group-hover:opacity-100 p-1 rounded-full hover:bg-red-100 text-slate-400 hover:text-red-600 transition cursor-pointer"
+                    className="absolute -bottom-0.5 -right-0.5 w-5 h-5 rounded-full bg-gradient-to-br from-[#22c55e] to-[#0ea5e9] text-white border-2 border-white flex items-center justify-center shadow-xs"
                   >
-                    <X className="w-3.5 h-3.5" />
+                    <Plus className="w-3 h-3 stroke-[3]" />
+                  </span>
+                </button>
+
+                <div
+                  onClick={() => {
+                    if (myOwnStories.length > 0) {
+                      setExternalViewEmail(currentUser.email);
+                    } else {
+                      setExternalCreatorMode('text');
+                    }
+                  }}
+                  className="flex-1 min-w-0 cursor-pointer"
+                >
+                  <p className="text-xs font-extrabold text-slate-800 truncate">
+                    {myOwnStories.length > 0 ? 'Mi estado' : 'Añadir estado'}
+                  </p>
+                  <p className="text-[11px] text-slate-500 truncate">
+                    {myOwnStories.length > 0
+                      ? `${myOwnStories.length} publicado(s) · Toca para ver`
+                      : '¿Cómo te sientes?'}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setExternalCreatorMode('text')}
+                    title="Nuevo estado de texto"
+                    className="w-8 h-8 rounded-full bg-sky-50 hover:bg-sky-100 text-[#0284c7] border border-sky-200 flex items-center justify-center cursor-pointer transition"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExternalCreatorMode('image')}
+                    title="Nuevo estado con foto"
+                    className="w-8 h-8 rounded-full bg-gradient-to-br from-[#0ea5e9] to-[#22c55e] text-white shadow-xs hover:brightness-110 flex items-center justify-center cursor-pointer transition"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
                   </button>
                 </div>
-              ))}
-            </div>
-          )}
+              </div>
 
-          <div>
-            <button type="button" onClick={() => setOpenFolders((f) => ({ ...f, online: !f.online }))} className="flex items-center gap-1 text-xs font-bold text-sky-900 mb-1 cursor-pointer">
-              {openFolders.online ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-              <span>
-                {searchQuery.trim()
-                  ? `Resultados de búsqueda (${filteredUsers.length})`
-                  : `Mis Contactos (${filteredUsers.length})`}
-              </span>
-            </button>
-            {openFolders.online && (
-              filteredUsers.length === 0 ? (
-                <div className="text-xs text-gray-500 italic p-3 text-center space-y-1">
-                  {searchQuery.trim() ? (
-                    <p>No se encontró ningún usuario con "{searchQuery}".</p>
-                  ) : (
-                    <>
-                      <p className="font-semibold text-sky-900 not-italic">Tu lista de contactos está vacía</p>
-                      <p>Aquí solo aparecen tus contactos agendados en el móvil. Usa el buscador superior para encontrar amigos por nombre, correo o teléfono.</p>
-                    </>
-                  )}
-                </div>
-              ) : (
-                filteredUsers.map((c) => {
-                  const isBlocked = blockedUsers.includes(c.email);
-                  return (
-                    <button
-                      key={c.id}
-                      onClick={() => {
-                        saveContactToBook(c.email);
-                        setSearchQuery('');
-                        setSelectedGroup(null);
-                        setSelectedContact(c);
-                      }}
-                      className={`w-full flex items-center gap-2 p-1.5 rounded-lg text-left mb-1 cursor-pointer ${selectedContact?.id === c.id ? 'bg-sky-100 border border-sky-300' : 'hover:bg-sky-50'}`}
-                    >
-                      {!compactView && <div className={`p-0.5 rounded border-2 ${STATUS_COLORS[c.status]}`}>{renderAvatar(c, 'w-8 h-8')}</div>}
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <MsnStatusGem status={c.status} />
-                          <span className="text-xs font-semibold text-gray-800 truncate">{c.username}</span>
-                          {isBlocked && (
-                            <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-red-100 text-red-700">Bloqueado</span>
-                          )}
-                        </div>
-                        {!compactView && (
-                          <div className="text-[11px] text-gray-500 truncate">
-                            {isBlocked ? 'Contacto bloqueado' : (c.nowPlaying ? `🎵 ${c.nowPlaying}` : (c.subnick || STATUS_LABELS[c.status]))}
+              {/* Lista vertical "Recientes" (solo estados de contactos permitidos por privacidad) */}
+              <div className="pt-1">
+                <p className="text-[11px] font-bold text-slate-400 uppercase tracking-wider px-1 mb-1.5">
+                  Recientes ({recentContactStories.length})
+                </p>
+
+                {recentContactStories.length === 0 ? (
+                  <p className="text-[11px] text-slate-400 italic px-2 py-2">
+                    No hay estados recientes visibles de tus contactos.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {recentContactStories.map((userStories) => {
+                      const latest = userStories[userStories.length - 1];
+                      const timeLabel = new Date(latest.created_at).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit'
+                      });
+
+                      return (
+                        <button
+                          key={latest.user_email}
+                          type="button"
+                          onClick={() => setExternalViewEmail(latest.user_email)}
+                          className="w-full flex items-center gap-2.5 p-2 rounded-2xl bg-white/85 hover:bg-sky-50 border border-sky-100/80 text-left transition cursor-pointer group"
+                        >
+                          <div className="p-0.5 rounded-full bg-gradient-to-tr from-[#22c55e] via-emerald-400 to-[#0ea5e9] group-hover:scale-105 transition-transform shrink-0">
+                            <div className="bg-white p-0.5 rounded-full">
+                              {renderAvatar({ username: latest.username, avatar: latest.avatar }, 'w-10 h-10 rounded-full')}
+                            </div>
                           </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-extrabold text-slate-800 truncate">{latest.username}</p>
+                            <p className="text-[11px] text-slate-500 truncate">
+                              Hoy, {timeLabel} · {userStories.length > 1 ? `${userStories.length} estados` : 'Ver estado'}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Sección Canales 100% reales y funcionales */}
+            <div className="pt-2 border-t border-sky-100 space-y-2">
+              <div className="flex items-center justify-between px-0.5">
+                <span className="text-xs font-extrabold text-sky-950 flex items-center gap-1">
+                  <Radio className="w-3.5 h-3.5 text-[#10b981]" /> Canales ({channels.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowCreateChannelModal(true)}
+                  className="px-2 py-0.5 rounded-full bg-sky-100 hover:bg-sky-200 text-[#0369a1] text-[10px] font-extrabold flex items-center gap-0.5 cursor-pointer transition"
+                >
+                  <Plus className="w-3 h-3" /> Crear canal
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500 leading-snug px-0.5">
+                Toca un canal para leer sus publicaciones en tiempo real o crea el tuyo propio.
+              </p>
+
+              <div className="space-y-1.5">
+                {channels
+                  .filter((ch) => !searchQuery.trim() || ch.name.toLowerCase().includes(searchQuery.trim().toLowerCase()))
+                  .map((channel) => {
+                    const isFollowing = channel.followers.includes(currentUser.email);
+                    const lastPost = channel.posts[channel.posts.length - 1];
+                    const isSelected = selectedChannel?.id === channel.id;
+
+                    return (
+                      <div
+                        key={channel.id}
+                        onClick={() => {
+                          setSelectedContact(null);
+                          setSelectedGroup(null);
+                          setSelectedChannelId(channel.id);
+                        }}
+                        className={`flex items-center gap-2.5 p-2 rounded-2xl border shadow-2xs cursor-pointer transition ${
+                          isSelected
+                            ? 'bg-sky-100/90 border-sky-300'
+                            : 'bg-white/90 hover:bg-sky-50 border-sky-100'
+                        }`}
+                      >
+                        <div className={`w-10 h-10 rounded-full bg-gradient-to-br ${channel.gradient} text-white font-black text-sm flex items-center justify-center shadow-xs shrink-0`}>
+                          {channel.name.slice(0, 1).toUpperCase()}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1">
+                            <p className="text-xs font-extrabold text-slate-800 truncate">{channel.name}</p>
+                            <span className="text-[9px] px-1.5 rounded-full bg-emerald-100 text-emerald-700 font-bold">
+                              {channel.followers.length}
+                            </span>
+                          </div>
+                          <p className="text-[10px] text-slate-500 truncate">
+                            {lastPost ? lastPost.text : channel.description}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onFollowChannel(channel.id);
+                          }}
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-bold transition cursor-pointer shrink-0 ${
+                            isFollowing
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                              : 'bg-gradient-to-r from-[#0ea5e9] to-[#22c55e] text-white shadow-2xs'
+                          }`}
+                        >
+                          {isFollowing ? 'Siguiendo' : 'Seguir'}
+                        </button>
+                      </div>
+                    );
+                  })}
+              </div>
+            </div>
+          </div>
+        ) : sidebarTab === 'calls' ? (
+          /* ===================================================================== */
+          /* PESTAÑA 3: HISTORIAL DE LLAMADAS                                      */
+          /* ===================================================================== */
+          <div className="p-2.5 flex-1 min-h-0 overflow-y-auto space-y-2 bg-gradient-to-b from-[#f8fcff] to-white">
+            <div className="flex items-center justify-between px-1">
+              <span className="text-xs font-extrabold text-sky-950 tracking-tight">
+                Recientes ({filteredCalls.length})
+              </span>
+              {callHistory.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (window.confirm('¿Vaciar todo el historial de llamadas?')) {
+                      onClearCallHistory();
+                    }
+                  }}
+                  title="Vaciar historial"
+                  className="text-[11px] font-bold text-red-600 hover:text-red-700 flex items-center gap-1 px-2 py-0.5 rounded-full hover:bg-red-50 cursor-pointer transition"
+                >
+                  <Trash2 className="w-3 h-3" /> Borrar
+                </button>
+              )}
+            </div>
+
+            {filteredCalls.length === 0 ? (
+              <div className="text-xs text-gray-500 p-6 text-center space-y-2">
+                <div className="w-12 h-12 mx-auto rounded-full bg-gradient-to-br from-sky-100 to-emerald-100 border border-white shadow-inner flex items-center justify-center text-[#0284c7]">
+                  <Phone className="w-5 h-5" />
+                </div>
+                <p className="font-bold text-sky-950">Sin llamadas recientes</p>
+                <p className="text-[11px] text-slate-500">
+                  Tus llamadas de voz y videollamadas entrantes, salientes y perdidas aparecerán aquí.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {filteredCalls.map((entry) => {
+                  const liveUser = otherUsers.find((u) => u.email === entry.contactEmail);
+                  const currentStatus = liveUser?.status || 'offline';
+                  const isMissed = entry.direction === 'missed';
+
+                  return (
+                    <div
+                      key={entry.id}
+                      className="flex items-center gap-2.5 p-2 rounded-2xl bg-white/90 hover:bg-sky-50/90 border border-sky-100/90 shadow-2xs transition"
+                    >
+                      <div className={`p-0.5 rounded-xl border-2 shrink-0 ${STATUS_COLORS[currentStatus]}`}>
+                        {renderAvatar(
+                          { username: entry.contactName, avatar: liveUser?.avatar || entry.contactAvatar },
+                          'w-9 h-9'
                         )}
                       </div>
-                    </button>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1">
+                          <span className={`text-xs font-extrabold truncate ${isMissed ? 'text-red-600' : 'text-slate-800'}`}>
+                            {entry.contactName}
+                          </span>
+                          {entry.withVideo && (
+                            <span className="text-[9px] font-bold px-1.5 py-0.2 rounded-full bg-sky-100 text-[#0369a1]">
+                              Vídeo
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1 mt-0.5 text-[11px] text-slate-500">
+                          {entry.direction === 'outgoing' ? (
+                            <PhoneOutgoing className="w-3.5 h-3.5 text-[#22c55e] shrink-0" />
+                          ) : entry.direction === 'incoming' ? (
+                            <PhoneIncoming className="w-3.5 h-3.5 text-[#0ea5e9] shrink-0" />
+                          ) : (
+                            <PhoneMissed className="w-3.5 h-3.5 text-red-500 shrink-0" />
+                          )}
+                          <span className={`truncate ${isMissed ? 'text-red-500 font-semibold' : ''}`}>
+                            {entry.direction === 'outgoing'
+                              ? 'Saliente'
+                              : entry.direction === 'incoming'
+                              ? 'Entrante'
+                              : 'Perdida'}{' '}
+                            · {entry.timestamp}
+                          </span>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => onCallFromHistory(entry)}
+                        title={entry.withVideo ? `Videollamar a ${entry.contactName}` : `Llamar a ${entry.contactName}`}
+                        className="w-9 h-9 rounded-full bg-gradient-to-br from-[#0ea5e9] to-[#22c55e] text-white shadow-sm hover:brightness-110 active:scale-95 flex items-center justify-center shrink-0 cursor-pointer transition border border-white"
+                      >
+                        {entry.withVideo ? <Video className="w-4 h-4" /> : <Phone className="w-4 h-4" />}
+                      </button>
+                    </div>
                   );
-                })
-              )
+                })}
+              </div>
             )}
           </div>
-        </div>
+        ) : (
+          /* ===================================================================== */
+          /* PESTAÑA 1: CHATS (SALAS GRUPALES + MIS CONTACTOS)                     */
+          /* ===================================================================== */
+          <div className="p-2.5 flex-1 min-h-0 overflow-y-auto space-y-2">
+            {groups.length > 0 && (
+              <div>
+                <button type="button" onClick={() => setOpenFolders((f) => ({ ...f, groups: !f.groups }))} className="flex items-center gap-1 text-xs font-bold text-sky-900 mb-1 cursor-pointer">
+                  {openFolders.groups ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                  <span>Salas Grupales ({groups.length})</span>
+                </button>
+                {openFolders.groups && groups.map((g) => (
+                  <div
+                    key={g.id}
+                    onClick={() => { setSelectedChannelId(null); setSelectedContact(null); setSelectedGroup(g); }}
+                    className={`group w-full flex items-center gap-2 p-2 rounded-lg text-left mb-1 cursor-pointer transition ${selectedGroup?.id === g.id ? 'bg-sky-100 border border-sky-300' : 'hover:bg-sky-50'}`}
+                  >
+                    <div className="p-1.5 rounded-lg bg-gradient-to-br from-sky-500 to-emerald-500 text-white shadow-xs">
+                      <MessageSquare className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-bold text-sky-950 truncate">{g.name}</div>
+                      <div className="text-[11px] text-gray-500 truncate">{g.members.join(', ')}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (window.confirm(`¿Eliminar o salir de la sala "${g.name}"?`)) {
+                          onDeleteGroup(g.id);
+                        }
+                      }}
+                      title="Eliminar sala grupal"
+                      className="opacity-0 group-hover:opacity-100 p-1 rounded-full hover:bg-red-100 text-slate-400 hover:text-red-600 transition cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div>
+              <button type="button" onClick={() => setOpenFolders((f) => ({ ...f, online: !f.online }))} className="flex items-center gap-1 text-xs font-bold text-sky-900 mb-1 cursor-pointer">
+                {openFolders.online ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                <span>
+                  {searchQuery.trim()
+                    ? `Resultados de búsqueda (${filteredUsers.length})`
+                    : `Mis Contactos (${filteredUsers.length})`}
+                </span>
+              </button>
+              {openFolders.online && (
+                filteredUsers.length === 0 ? (
+                  <div className="text-xs text-gray-500 italic p-3 text-center space-y-1">
+                    {searchQuery.trim() ? (
+                      <p>No se encontró ningún usuario con "{searchQuery}".</p>
+                    ) : (
+                      <>
+                        <p className="font-semibold text-sky-900 not-italic">Tu lista de contactos está vacía</p>
+                        <p>Aquí solo aparecen tus contactos agendados en el móvil. Usa el buscador superior para encontrar amigos por nombre, correo o teléfono.</p>
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  filteredUsers.map((c) => {
+                    const isBlocked = blockedUsers.includes(c.email);
+                    return (
+                      <button
+                        key={c.id}
+                        onClick={() => {
+                          saveContactToBook(c.email);
+                          setSearchQuery('');
+                          setSelectedChannelId(null);
+                          setSelectedGroup(null);
+                          setSelectedContact(c);
+                        }}
+                        className={`w-full flex items-center gap-2 p-1.5 rounded-lg text-left mb-1 cursor-pointer ${selectedContact?.id === c.id ? 'bg-sky-100 border border-sky-300' : 'hover:bg-sky-50'}`}
+                      >
+                        {!compactView && <div className={`p-0.5 rounded border-2 ${STATUS_COLORS[c.status]}`}>{renderAvatar(c, 'w-8 h-8')}</div>}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <MsnStatusGem status={c.status} />
+                            <span className="text-xs font-semibold text-gray-800 truncate">{c.username}</span>
+                            {isBlocked && (
+                              <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-red-100 text-red-700">Bloqueado</span>
+                            )}
+                          </div>
+                          {!compactView && (
+                            <div className="text-[11px] text-gray-500 truncate">
+                              {isBlocked ? 'Contacto bloqueado' : (c.nowPlaying ? `🎵 ${c.nowPlaying}` : (c.subnick || STATUS_LABELS[c.status]))}
+                            </div>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })
+                )
+              )}
+            </div>
+          </div>
+        )}
       </div>
-      {/* Columna Derecha: Área de conversación, llamadas, juegos, multimedia y envío */}
+      {/* Columna Derecha: Canal abierto, Conversación individual/grupal o Bienvenida */}
       <div className={`${activeTargetId ? 'flex' : 'hidden md:flex'} flex-1 h-full min-h-0 bg-white/95 backdrop-blur-md rounded-2xl md:rounded-xl shadow-xl border border-white/80 flex-col overflow-hidden relative`}>
-        {/* Superposición animada cuando se recibe o envía un guiño */}
         {activeWink && (
           <MsnWinkOverlay
             emoji={activeWink.emoji}
@@ -669,7 +1139,138 @@ export function ChatPanel(props: ChatPanelProps) {
           />
         )}
 
-        {activeTargetId ? (
+        {selectedChannel ? (
+          /* ===================================================================== */
+          /* VISTA DE CANAL ABIERTO (100% REAL Y FUNCIONAL ESTILO WHATSAPP)        */
+          /* ===================================================================== */
+          <>
+            <div className="p-2.5 bg-gradient-to-r from-[#e0f2fe] via-[#f0f9ff] to-[#dcfce7] border-b border-sky-200 flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setSelectedChannelId(null)}
+                  className="md:hidden p-1.5 rounded-lg bg-white border border-sky-200 text-sky-900 shrink-0 cursor-pointer"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                </button>
+                <div className={`w-10 h-10 rounded-full bg-gradient-to-br ${selectedChannel.gradient} text-white font-black text-base flex items-center justify-center shadow-sm shrink-0`}>
+                  {selectedChannel.name.slice(0, 1).toUpperCase()}
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <h2 className="font-black text-sky-950 text-sm truncate">{selectedChannel.name}</h2>
+                    <span className="text-[10px] font-bold px-2 py-0.2 rounded-full bg-emerald-100 text-emerald-800">
+                      {selectedChannel.followers.length} {selectedChannel.followers.length === 1 ? 'seguidor' : 'seguidores'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600 truncate">{selectedChannel.description}</p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => onFollowChannel(selectedChannel.id)}
+                className={`px-3.5 py-1.5 rounded-full text-xs font-extrabold cursor-pointer transition shrink-0 ${
+                  selectedChannel.followers.includes(currentUser.email)
+                    ? 'bg-white text-emerald-700 border border-emerald-300 hover:bg-red-50 hover:text-red-600 hover:border-red-200'
+                    : 'bg-gradient-to-r from-[#0284c7] to-[#22c55e] text-white shadow-sm'
+                }`}
+              >
+                {selectedChannel.followers.includes(currentUser.email) ? 'Siguiendo ✓' : '+ Seguir canal'}
+              </button>
+            </div>
+
+            {/* Publicaciones del canal en tiempo real */}
+            <div className="flex-1 min-h-0 p-4 overflow-y-auto space-y-3 bg-gradient-to-b from-[#f5fbff] to-white">
+              <div className="mx-auto max-w-md px-3.5 py-2 rounded-2xl bg-sky-50 border border-sky-200/80 text-center">
+                <p className="text-[11px] text-sky-900 font-medium">
+                  📢 Canal público creado por <b>{selectedChannel.ownerName}</b>. Las publicaciones se sincronizan en tiempo real con todos los seguidores.
+                </p>
+              </div>
+
+              {selectedChannel.posts.map((post) => (
+                <div
+                  key={post.id}
+                  className="max-w-lg mx-auto bg-white rounded-2xl p-3.5 border border-sky-100 shadow-sm space-y-2"
+                >
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-extrabold text-[#0284c7]">{post.authorName}</span>
+                    <span className="text-slate-400">{post.timestamp}</span>
+                  </div>
+                  {post.mediaUrl && (
+                    <img
+                      src={post.mediaUrl}
+                      alt="Publicación del canal"
+                      className="w-full max-h-72 object-contain rounded-xl border border-sky-100 bg-slate-50"
+                    />
+                  )}
+                  {post.text && (
+                    <div className="text-sm text-slate-800 leading-relaxed">
+                      <WhatsappEmojiText text={post.text} color="#1e293b" />
+                    </div>
+                  )}
+                </div>
+              ))}
+              <div ref={messagesEndRef} />
+            </div>
+
+            {/* Barra de publicación (disponible para el administrador del canal o canal oficial) */}
+            {(selectedChannel.ownerEmail === currentUser.email || selectedChannel.ownerEmail === 'sistema@kovio.app') ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!channelPostText.trim()) return;
+                  onPostChannel(selectedChannel.id, channelPostText.trim());
+                  setChannelPostText('');
+                }}
+                className="p-2.5 bg-white border-t border-sky-200 flex items-center gap-2 shrink-0"
+              >
+                <button
+                  type="button"
+                  onClick={() => channelPhotoInputRef.current?.click()}
+                  title="Publicar imagen en el canal"
+                  className="p-2 rounded-full bg-sky-50 hover:bg-sky-100 text-[#0284c7] border border-sky-200 cursor-pointer shrink-0"
+                >
+                  <ImageIcon className="w-4 h-4" />
+                </button>
+                <input
+                  ref={channelPhotoInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const reader = new FileReader();
+                    reader.onloadend = () => {
+                      onPostChannel(selectedChannel.id, channelPostText.trim(), reader.result as string);
+                      setChannelPostText('');
+                    };
+                    reader.readAsDataURL(file);
+                    e.target.value = '';
+                  }}
+                />
+                <input
+                  type="text"
+                  value={channelPostText}
+                  onChange={(e) => setChannelPostText(e.target.value)}
+                  placeholder={`Publicar novedad en ${selectedChannel.name}...`}
+                  className="flex-1 min-w-0 px-3.5 py-2 text-sm border border-sky-300 rounded-full focus:outline-none focus:border-sky-500"
+                />
+                <button
+                  type="submit"
+                  className="px-4 py-2 msn-btn-glossy font-bold text-xs rounded-full flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" /> Publicar
+                </button>
+              </form>
+            ) : (
+              <div className="p-2.5 bg-sky-50 border-t border-sky-100 text-center text-[11px] text-slate-500 shrink-0">
+                Solo el administrador (<b>{selectedChannel.ownerName}</b>) puede publicar novedades en este canal.
+              </div>
+            )}
+          </>
+        ) : activeTargetId ? (
           <>
             {/* Cabecera del chat activo (contacto individual o sala grupal) */}
             <div className="p-2 md:p-2.5 bg-gradient-to-b from-sky-100 to-sky-50 border-b border-sky-200 flex items-center justify-between gap-2 shrink-0">
@@ -709,7 +1310,6 @@ export function ChatPanel(props: ChatPanelProps) {
                 )}
               </div>
 
-              {/* Botón para salir o eliminar sala grupal */}
               {selectedGroup && (
                 <button
                   type="button"
@@ -725,7 +1325,6 @@ export function ChatPanel(props: ChatPanelProps) {
                 </button>
               )}
 
-              {/* Botones de llamada, videollamada y bloqueo de contacto */}
               {selectedContact && (
                 <div className="flex items-center gap-1.5 shrink-0">
                   {!isSelectedContactBlocked && (
@@ -767,7 +1366,6 @@ export function ChatPanel(props: ChatPanelProps) {
               )}
             </div>
 
-            {/* Banner de llamada o videollamada entrante */}
             {selectedContact && !isSelectedContactBlocked && incomingCall && incomingCall.fromId === selectedContact.id && (
               <div className="bg-emerald-50 border-b border-emerald-300 px-3 py-2 flex items-center justify-between text-xs shrink-0">
                 <span className="font-bold text-emerald-900 animate-pulse">
@@ -780,7 +1378,6 @@ export function ChatPanel(props: ChatPanelProps) {
               </div>
             )}
 
-            {/* Panel activo de llamada WebRTC */}
             {selectedContact && activeCall && activeCall.opponentId === selectedContact.id && (
               <MsnCallPanel
                 socket={socket}
@@ -793,7 +1390,6 @@ export function ChatPanel(props: ChatPanelProps) {
               />
             )}
 
-            {/* Banner de invitación a minijuego */}
             {selectedContact && !isSelectedContactBlocked && gameInvite && gameInvite.fromId === selectedContact.id && (
               <div className="bg-teal-50 border-b border-teal-300 px-3 py-2 flex items-center justify-between text-xs shrink-0">
                 <span className="font-semibold text-teal-900">
@@ -806,7 +1402,6 @@ export function ChatPanel(props: ChatPanelProps) {
               </div>
             )}
 
-            {/* Panel activo de minijuegos (3 en Raya / Damas) */}
             {selectedContact && activeGame && activeGame.opponentId === selectedContact.id && (
               <MsnGamesPanel
                 socket={socket}
@@ -818,7 +1413,6 @@ export function ChatPanel(props: ChatPanelProps) {
               />
             )}
 
-            {/* Historial de mensajes + columna lateral de avatares grandes */}
             <div className="flex-1 min-h-0 flex overflow-hidden bg-white">
               <div className="flex-1 min-h-0 p-3 md:p-4 overflow-y-auto space-y-3">
                 {selectedContact && (
@@ -837,7 +1431,6 @@ export function ChatPanel(props: ChatPanelProps) {
                       </div>
                     ) : (
                       <div>
-                        {/* Cabecera del mensaje con hora y estado de entrega (1 check / 2 checks) estilo WhatsApp */}
                         <div className="inline-flex items-center gap-1.5 flex-wrap">
                           <span className={`font-bold text-xs ${msg.fromId === 'me' ? 'text-sky-700' : 'text-emerald-700'}`}>
                             {msg.senderName} dice:
@@ -858,10 +1451,8 @@ export function ChatPanel(props: ChatPanelProps) {
                           )}
                         </div>
 
-                        {/* Texto con emojis estilo WhatsApp/MSN */}
                         {msg.text && <WhatsappEmojiText text={msg.text} color={msg.color} />}
 
-                        {/* Imagen o dibujo a mano alzada */}
                         {msg.mediaUrl && (msg.mediaType === 'image' || msg.mediaType === 'drawing') && (
                           <img
                             src={msg.mediaUrl}
@@ -870,7 +1461,6 @@ export function ChatPanel(props: ChatPanelProps) {
                           />
                         )}
 
-                        {/* Nota de voz sin descarga, con velocidad 1x/1.5x/2x y checks en tiempo real */}
                         {msg.mediaUrl && msg.mediaType === 'audio' && (
                           <KovioAudioBubble
                             msg={msg}
@@ -879,7 +1469,6 @@ export function ChatPanel(props: ChatPanelProps) {
                           />
                         )}
 
-                        {/* Reproductor de vídeo */}
                         {msg.mediaUrl && msg.mediaType === 'video' && (
                           <video
                             controls
@@ -889,7 +1478,6 @@ export function ChatPanel(props: ChatPanelProps) {
                           />
                         )}
 
-                        {/* Archivo adjunto descargable */}
                         {msg.mediaUrl && msg.mediaType === 'file' && (
                           <a
                             href={msg.mediaUrl}
@@ -912,7 +1500,6 @@ export function ChatPanel(props: ChatPanelProps) {
                 <div ref={messagesEndRef} />
               </div>
 
-              {/* Panel lateral derecho con avatares grandes estilo Windows Live Messenger */}
               {selectedContact && (
                 <div className="hidden lg:flex w-32 bg-gradient-to-b from-sky-50/80 to-white border-l border-sky-100 p-3 flex-col justify-between items-center">
                   <div className="flex flex-col items-center gap-1">
@@ -931,7 +1518,6 @@ export function ChatPanel(props: ChatPanelProps) {
               )}
             </div>
 
-            {/* Zona inferior: Aviso de bloqueo o Barra de herramientas + Formulario de envío */}
             {isSelectedContactBlocked && selectedContact ? (
               <div className="p-3 bg-amber-50 border-t border-amber-200 text-center shrink-0">
                 <button
@@ -986,7 +1572,6 @@ export function ChatPanel(props: ChatPanelProps) {
                       const trimmed = val.trim();
                       const isSingleEmoji = /^(\p{Emoji_Presentation}|\p{Extended_Pictographic})(\uFE0F|\u200D(\p{Emoji_Presentation}|\p{Extended_Pictographic}))*$/u.test(trimmed);
 
-                      // Envío instantáneo si se escribe un único emoji con la caja vacía
                       if (inputText === '' && isSingleEmoji) {
                         onSendMessage({ text: trimmed, color: textColor });
                         setInputText('');
@@ -1012,7 +1597,6 @@ export function ChatPanel(props: ChatPanelProps) {
             )}
           </>
         ) : (
-          /* Pantalla de bienvenida cuando no hay ningún chat seleccionado */
           <div className="flex-1 flex flex-col items-center justify-center text-gray-400 p-6">
             <KovioLogo isConnected={currentUser.status !== 'offline'} />
             <h2 className="text-2xl font-black tracking-tight bg-gradient-to-r from-[#0284c7] via-[#0ea5e9] to-[#22c55e] bg-clip-text text-transparent mt-3">
@@ -1020,13 +1604,343 @@ export function ChatPanel(props: ChatPanelProps) {
             </h2>
             <p className="font-semibold text-sky-900 mt-1">Selecciona un contacto o busca uno nuevo</p>
             <p className="text-xs text-gray-500 mt-1 text-center max-w-xs">
-              Usa el buscador superior para encontrar amigos por nombre, correo o teléfono, o crea una sala grupal.
+              Usa el buscador superior para encontrar amigos por nombre, correo o teléfono, o explora Novedades y Llamadas.
             </p>
           </div>
         )}
       </div>
 
-      {/* Modal para crear una nueva sala grupal */}
+      {/* ===================================================================== */}
+      {/* MODAL CREAR CANAL REAL EN KOVIO+                                      */}
+      {/* ===================================================================== */}
+      {showCreateChannelModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!newChannelName.trim()) return;
+              onCreateChannel(newChannelName.trim(), newChannelDesc.trim());
+              setNewChannelName('');
+              setNewChannelDesc('');
+              setShowCreateChannelModal(false);
+            }}
+            className="w-full max-w-sm bg-gradient-to-b from-white via-[#f5fbff] to-[#e6f7ff] border-2 border-white rounded-3xl shadow-2xl overflow-hidden"
+          >
+            <div className="p-4 bg-gradient-to-r from-[#0284c7] via-[#0ea5e9] to-[#22c55e] text-white flex items-center justify-between">
+              <h3 className="font-black text-base">Crear canal en Kovio+</h3>
+              <button
+                type="button"
+                onClick={() => setShowCreateChannelModal(false)}
+                className="p-1 rounded-full bg-white/20 hover:bg-white/30 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3">
+              <div>
+                <label className="text-xs font-bold text-sky-950 block mb-1">Nombre del canal</label>
+                <input
+                  type="text"
+                  required
+                  maxLength={42}
+                  placeholder="Ej. Noticias Gaming, Música Chill..."
+                  value={newChannelName}
+                  onChange={(e) => setNewChannelName(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-sky-200 rounded-xl focus:outline-none focus:border-sky-400"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-bold text-sky-950 block mb-1">Descripción</label>
+                <textarea
+                  rows={3}
+                  maxLength={140}
+                  placeholder="¿De qué trata tu canal?"
+                  value={newChannelDesc}
+                  onChange={(e) => setNewChannelDesc(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-sky-200 rounded-xl focus:outline-none focus:border-sky-400 resize-none"
+                />
+              </div>
+              <button
+                type="submit"
+                className="w-full py-2.5 rounded-full font-bold text-xs text-white bg-gradient-to-r from-[#0284c7] to-[#22c55e] shadow-md cursor-pointer"
+              >
+                Crear canal ahora
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* MODAL DE PRIVACIDAD DE ESTADOS (CANDADO 🔒) SINCRONIZADO CON SERVIDOR */}
+      {/* ===================================================================== */}
+      {showStoryPrivacyModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3">
+          <div className="w-full max-w-md bg-gradient-to-b from-white via-[#f5fbff] to-[#e6f7ff] border-2 border-white rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[85dvh]">
+            <div className="p-4 bg-gradient-to-r from-[#0284c7] via-[#0ea5e9] to-[#22c55e] text-white flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  if (editingPrivacyList) {
+                    setEditingPrivacyList(null);
+                    setPrivacySearch('');
+                  } else {
+                    setShowStoryPrivacyModal(false);
+                  }
+                }}
+                className="p-1.5 rounded-full bg-white/20 hover:bg-white/30 cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" />
+              </button>
+              <div className="min-w-0 flex-1">
+                <h3 className="font-black text-base tracking-tight">
+                  {editingPrivacyList === 'except'
+                    ? 'Ocultar estado a...'
+                    : editingPrivacyList === 'only'
+                    ? 'Compartir estado solo con...'
+                    : editingPrivacyList === 'close_friends'
+                    ? 'Mejores amigos 💜'
+                    : 'Privacidad de estados'}
+                </h3>
+                <p className="text-[11px] text-white/85">
+                  {editingPrivacyList
+                    ? 'Selecciona los contactos de tu lista'
+                    : 'Público que puede ver mi estado'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingPrivacyList(null);
+                  setShowStoryPrivacyModal(false);
+                }}
+                className="p-1.5 rounded-full bg-white/20 hover:bg-white/30 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {editingPrivacyList ? (
+              <div className="p-4 flex-1 min-h-0 flex flex-col space-y-3 overflow-hidden">
+                <div className="flex items-center gap-2 bg-white border border-sky-200 rounded-xl px-3 py-1.5">
+                  <Search className="w-4 h-4 text-sky-500" />
+                  <input
+                    type="text"
+                    value={privacySearch}
+                    onChange={(e) => setPrivacySearch(e.target.value)}
+                    placeholder="Buscar contacto..."
+                    className="w-full text-xs bg-transparent focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex-1 overflow-y-auto space-y-1.5 pr-1">
+                  {agendaUsers
+                    .filter((u) => !privacySearch.trim() || u.username.toLowerCase().includes(privacySearch.trim().toLowerCase()))
+                    .map((contact) => {
+                      const targetList =
+                        editingPrivacyList === 'except'
+                          ? storyPrivacy.excludedEmails
+                          : editingPrivacyList === 'only'
+                          ? storyPrivacy.includedEmails
+                          : storyPrivacy.closeFriendsEmails;
+
+                      const isChecked = targetList.includes(contact.email);
+
+                      const togglePerson = () => {
+                        const updatedList = isChecked
+                          ? targetList.filter((em) => em !== contact.email)
+                          : [...targetList, contact.email];
+
+                        if (editingPrivacyList === 'except') {
+                          onUpdateStoryPrivacy({ ...storyPrivacy, mode: 'except', excludedEmails: updatedList });
+                        } else if (editingPrivacyList === 'only') {
+                          onUpdateStoryPrivacy({ ...storyPrivacy, mode: 'only', includedEmails: updatedList });
+                        } else {
+                          onUpdateStoryPrivacy({ ...storyPrivacy, mode: 'close_friends', closeFriendsEmails: updatedList });
+                        }
+                      };
+
+                      return (
+                        <button
+                          key={contact.email}
+                          type="button"
+                          onClick={togglePerson}
+                          className={`w-full flex items-center gap-3 p-2.5 rounded-2xl border text-left transition cursor-pointer ${
+                            isChecked
+                              ? 'bg-sky-50 border-sky-300 shadow-2xs'
+                              : 'bg-white/90 border-sky-100 hover:bg-sky-50/50'
+                          }`}
+                        >
+                          {renderAvatar(contact, 'w-9 h-9 rounded-full')}
+                          <div className="flex-1 min-w-0">
+                            <p className="text-xs font-extrabold text-slate-800 truncate">{contact.username}</p>
+                            <p className="text-[10px] text-slate-400 truncate">{contact.email}</p>
+                          </div>
+                          <span
+                            className={`w-5 h-5 rounded-full flex items-center justify-center border-2 transition ${
+                              isChecked
+                                ? editingPrivacyList === 'except'
+                                  ? 'bg-red-500 border-red-500 text-white'
+                                  : editingPrivacyList === 'close_friends'
+                                  ? 'bg-purple-600 border-purple-600 text-white'
+                                  : 'bg-[#22c55e] border-[#22c55e] text-white'
+                                : 'border-slate-300 bg-white'
+                            }`}
+                          >
+                            {isChecked && <Check className="w-3 h-3 stroke-[3]" />}
+                          </span>
+                        </button>
+                      );
+                    })}
+
+                  {agendaUsers.length === 0 && (
+                    <p className="text-xs text-slate-500 text-center py-6">
+                      Aún no tienes contactos guardados en tu lista.
+                    </p>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingPrivacyList(null);
+                    setPrivacySearch('');
+                  }}
+                  className="w-full py-2.5 rounded-full font-bold text-xs text-white bg-gradient-to-r from-[#0284c7] to-[#22c55e] shadow-md cursor-pointer"
+                >
+                  Listo
+                </button>
+              </div>
+            ) : (
+              <div className="p-4 space-y-2.5 overflow-y-auto">
+                <p className="text-xs font-bold text-sky-900 px-1">Público que puede ver mi estado</p>
+
+                <div
+                  onClick={() => onUpdateStoryPrivacy({ ...storyPrivacy, mode: 'contacts' })}
+                  className={`flex items-center gap-3 p-3 rounded-2xl border cursor-pointer transition ${
+                    storyPrivacy.mode === 'contacts'
+                      ? 'bg-white border-sky-400 shadow-sm'
+                      : 'bg-white/75 border-sky-100 hover:bg-white'
+                  }`}
+                >
+                  <div className="w-10 h-10 rounded-full bg-sky-100 text-[#0284c7] flex items-center justify-center shrink-0">
+                    <Users className="w-5 h-5" />
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-xs font-extrabold text-slate-800">Mis contactos</p>
+                    <p className="text-[11px] text-slate-500">Todos los contactos de tu agenda</p>
+                  </div>
+                  <span className={`w-5 h-5 rounded-full border-2 flex items-center justify-center ${storyPrivacy.mode === 'contacts' ? 'border-[#22c55e]' : 'border-slate-300'}`}>
+                    {storyPrivacy.mode === 'contacts' && <span className="w-2.5 h-2.5 rounded-full bg-[#22c55e]" />}
+                  </span>
+                </div>
+
+                <div
+                  onClick={() => onUpdateStoryPrivacy({ ...storyPrivacy, mode: 'except' })}
+                  className={`flex items-center gap-3 p-3 rounded-2xl border cursor-pointer transition ${
+                    storyPrivacy.mode === 'except'
+                      ? 'bg-white border-sky-400 shadow-sm'
+                      : 'bg-white/75 border-sky-100 hover:bg-white'
+                  }`}
+                >
+                  <div className="w-10 h-10 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                    <UserX className="w-5 h-5" />
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-xs font-extrabold text-slate-800">Mis contactos, excepto...</p>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditingPrivacyList('except');
+                      }}
+                      className="text-[11px] font-bold text-[#059669] hover:underline cursor-pointer mt-0.5"
+                    >
+                      {storyPrivacy.excludedEmails.length} excluidos · Editar &gt;
+                    </button>
+                  </div>
+                  <span className={`w-5 h-5 rounded-full border-2 flex items-center justify-center ${storyPrivacy.mode === 'except' ? 'border-[#22c55e]' : 'border-slate-300'}`}>
+                    {storyPrivacy.mode === 'except' && <span className="w-2.5 h-2.5 rounded-full bg-[#22c55e]" />}
+                  </span>
+                </div>
+
+                <div
+                  onClick={() => onUpdateStoryPrivacy({ ...storyPrivacy, mode: 'only' })}
+                  className={`flex items-center gap-3 p-3 rounded-2xl border cursor-pointer transition ${
+                    storyPrivacy.mode === 'only'
+                      ? 'bg-white border-sky-400 shadow-sm'
+                      : 'bg-white/75 border-sky-100 hover:bg-white'
+                  }`}
+                >
+                  <div className="w-10 h-10 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                    <UserCheck className="w-5 h-5" />
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-xs font-extrabold text-slate-800">Solo compartir con...</p>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditingPrivacyList('only');
+                      }}
+                      className="text-[11px] font-bold text-[#059669] hover:underline cursor-pointer mt-0.5"
+                    >
+                      {storyPrivacy.includedEmails.length} {storyPrivacy.includedEmails.length === 1 ? 'incluido' : 'incluidos'} · Editar &gt;
+                    </button>
+                  </div>
+                  <span className={`w-5 h-5 rounded-full border-2 flex items-center justify-center ${storyPrivacy.mode === 'only' ? 'border-[#22c55e]' : 'border-slate-300'}`}>
+                    {storyPrivacy.mode === 'only' && <span className="w-2.5 h-2.5 rounded-full bg-[#22c55e]" />}
+                  </span>
+                </div>
+
+                <div
+                  onClick={() => onUpdateStoryPrivacy({ ...storyPrivacy, mode: 'close_friends' })}
+                  className={`flex items-center gap-3 p-3 rounded-2xl border cursor-pointer transition ${
+                    storyPrivacy.mode === 'close_friends'
+                      ? 'bg-white border-purple-400 shadow-sm'
+                      : 'bg-white/75 border-sky-100 hover:bg-white'
+                  }`}
+                >
+                  <div className="w-10 h-10 rounded-full bg-purple-100 text-purple-600 flex items-center justify-center shrink-0">
+                    <Heart className="w-5 h-5 fill-purple-500 text-purple-500" />
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-xs font-extrabold text-slate-800">Mejores amigos</p>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditingPrivacyList('close_friends');
+                      }}
+                      className="text-[11px] font-bold text-[#059669] hover:underline cursor-pointer mt-0.5"
+                    >
+                      {storyPrivacy.closeFriendsEmails.length > 0
+                        ? `${storyPrivacy.closeFriendsEmails.length} incluidos · Editar >`
+                        : 'Incluir personas >'}
+                    </button>
+                  </div>
+                  <span className={`w-5 h-5 rounded-full border-2 flex items-center justify-center ${storyPrivacy.mode === 'close_friends' ? 'border-[#22c55e]' : 'border-slate-300'}`}>
+                    {storyPrivacy.mode === 'close_friends' && <span className="w-2.5 h-2.5 rounded-full bg-[#22c55e]" />}
+                  </span>
+                </div>
+
+                <p className="text-[10px] text-slate-500 text-center pt-1">
+                  Los cambios se sincronizan al instante con todos tus dispositivos.
+                </p>
+
+                <button
+                  type="button"
+                  onClick={() => setShowStoryPrivacyModal(false)}
+                  className="w-full py-2.5 rounded-full font-bold text-xs text-white bg-gradient-to-r from-[#0284c7] to-[#22c55e] shadow-md cursor-pointer"
+                >
+                  Guardar privacidad
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {showGroupModal && (
         <CreateGroupModal
           contacts={agendaUsers}
@@ -1035,7 +1949,6 @@ export function ChatPanel(props: ChatPanelProps) {
         />
       )}
 
-      {/* Notificación emergente (Toast) estilo MSN cuando un contacto inicia sesión */}
       {toastUser && agendaUsers.some((u) => u.email === toastUser.email) && !blockedUsers.includes(toastUser.email) && (
         <div className="fixed bottom-4 right-4 bg-white/95 border-2 border-sky-400 shadow-2xl rounded-lg p-3 flex items-center gap-3 z-40">
           {renderAvatar(toastUser, 'w-10 h-10')}

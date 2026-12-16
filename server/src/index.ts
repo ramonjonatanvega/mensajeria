@@ -151,10 +151,11 @@ async function sendRealVerificationSms(toPhone: string, code: string) {
 }
 
 // Carpeta persistente para archivos subidos (notas de voz, imágenes, vídeos y documentos)
-const uploadsDir = process.env.DB_PATH
-  ? path.join(path.dirname(process.env.DB_PATH), 'uploads')
-  : path.join(__dirname, '..', 'uploads');
+const dataBaseDir = process.env.DB_PATH
+  ? path.dirname(process.env.DB_PATH)
+  : path.join(__dirname, '..');
 
+const uploadsDir = path.join(dataBaseDir, 'uploads');
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
@@ -174,10 +175,6 @@ const upload = multer({
 
 app.use('/uploads', express.static(uploadsDir));
 
-/**
- * Endpoint HTTP para subir archivos multimedia (notas de voz, fotos, vídeos y archivos)
- * devolviendo su URL pública en Railway.
- */
 app.post('/upload', upload.single('file'), (req, res) => {
   if (!req.file) {
     res.status(400).json({ error: 'No se recibió ningún archivo.' });
@@ -200,7 +197,6 @@ app.post('/upload', upload.single('file'), (req, res) => {
   });
 });
 
-// Endpoint de comprobación de estado para Railway Healthcheck
 app.get('/health', (_req, res) => {
   res.status(200).json({ status: 'ok', app: 'Kovio+ Messenger' });
 });
@@ -214,9 +210,6 @@ const io = new Server(server, {
 
 const JWT_SECRET = process.env.JWT_SECRET || 'kovio_plus_super_secret_key_2026_change_in_prod';
 
-/**
- * Firma un token de sesión JWT con validez de 7 días para mantener la sesión iniciada.
- */
 function signSessionToken(payload: { email: string; username: string }): string {
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
   const body = Buffer.from(
@@ -226,9 +219,6 @@ function signSessionToken(payload: { email: string; username: string }): string 
   return `${header}.${body}.${signature}`;
 }
 
-/**
- * Verifica la autenticidad y vigencia de un token JWT de sesión.
- */
 function verifySessionToken(token: string): { email: string; username: string } | null {
   try {
     const parts = token.split('.');
@@ -263,13 +253,129 @@ export interface UserSession {
   sessionToken?: string;
 }
 
-// Mapas en memoria para sesiones activas, control anti-spam y códigos temporales
+export interface StoryPrivacyRule {
+  mode: 'contacts' | 'except' | 'only' | 'close_friends';
+  excludedEmails: string[];
+  includedEmails: string[];
+  closeFriendsEmails: string[];
+}
+
+export interface ChannelPost {
+  id: string;
+  authorName: string;
+  text: string;
+  mediaUrl?: string;
+  timestamp: string;
+}
+
+export interface KovioChannel {
+  id: string;
+  name: string;
+  description: string;
+  ownerEmail: string;
+  ownerName: string;
+  followers: string[];
+  posts: ChannelPost[];
+  gradient: string;
+}
+
+// Persistencia en disco para reglas de privacidad de estados y canales reales
+const stateFilePath = path.join(dataBaseDir, 'kovio_social_state.json');
+
+interface PersistedSocialState {
+  storyPrivacy: Record<string, StoryPrivacyRule>;
+  channels: KovioChannel[];
+}
+
+function loadSocialState(): PersistedSocialState {
+  try {
+    if (fs.existsSync(stateFilePath)) {
+      const parsed = JSON.parse(fs.readFileSync(stateFilePath, 'utf8')) as PersistedSocialState;
+      return {
+        storyPrivacy: parsed.storyPrivacy || {},
+        channels: Array.isArray(parsed.channels) ? parsed.channels : []
+      };
+    }
+  } catch {
+    // Usar estado inicial por defecto
+  }
+  return {
+    storyPrivacy: {},
+    channels: [
+      {
+        id: 'ch_kovio_oficial',
+        name: 'Kovio+ Oficial',
+        description: 'Novedades, trucos y lanzamientos oficiales de Kovio+ Messenger.',
+        ownerEmail: 'sistema@kovio.app',
+        ownerName: 'Equipo Kovio+',
+        followers: [],
+        gradient: 'from-[#0284c7] to-[#22c55e]',
+        posts: [
+          {
+            id: 'post_welcome_1',
+            authorName: 'Equipo Kovio+',
+            text: '✨ ¡Bienvenidos a los Canales de Kovio+! Aquí podrás seguir comunidades o crear tu propio canal para compartir novedades en tiempo real.',
+            timestamp: 'Hoy, 12:00'
+          }
+        ]
+      }
+    ]
+  };
+}
+
+const socialState = loadSocialState();
+
+function saveSocialState() {
+  try {
+    fs.writeFileSync(stateFilePath, JSON.stringify(socialState, null, 2), 'utf8');
+  } catch (err) {
+    console.error('Error guardando estado social:', err);
+  }
+}
+
+/**
+ * Filtra las historias activas según las reglas de privacidad configuradas
+ * por cada autor (Mis contactos, Excepto..., Solo compartir con..., Mejores amigos).
+ */
+function getStoriesForViewer(viewerEmail: string) {
+  const viewer = (viewerEmail || '').trim().toLowerCase();
+  const allStories = getActiveStories();
+
+  return allStories.filter((story) => {
+    const author = (story.user_email || '').trim().toLowerCase();
+    // El autor siempre ve sus propios estados
+    if (author === viewer) return true;
+
+    const rule = socialState.storyPrivacy[author];
+    if (!rule || rule.mode === 'contacts') return true;
+
+    if (rule.mode === 'except') {
+      return !rule.excludedEmails.map((e) => e.toLowerCase()).includes(viewer);
+    }
+    if (rule.mode === 'only') {
+      return rule.includedEmails.map((e) => e.toLowerCase()).includes(viewer);
+    }
+    if (rule.mode === 'close_friends') {
+      return rule.closeFriendsEmails.map((e) => e.toLowerCase()).includes(viewer);
+    }
+    return true;
+  });
+}
+
+/**
+ * Envía a cada usuario conectado únicamente los estados que tiene permiso para ver.
+ */
+function broadcastFilteredStories() {
+  for (const [sockId, session] of onlineUsers.entries()) {
+    io.to(sockId).emit('stories:update', getStoriesForViewer(session.email));
+  }
+}
+
 const onlineUsers = new Map<string, UserSession>();
 const messageTimestamps = new Map<string, number[]>();
 const lastNudgeAt = new Map<string, number>();
 const pendingVerificationCodes = new Map<string, { code: string; expiresAt: number }>();
 
-// Limpia cada 15 minutos los códigos de verificación caducados para evitar consumo innecesario de RAM
 setInterval(() => {
   const now = Date.now();
   for (const [key, entry] of pendingVerificationCodes.entries()) {
@@ -279,10 +385,6 @@ setInterval(() => {
   }
 }, 15 * 60 * 1000);
 
-/**
- * Combina los usuarios conectados actualmente en Socket.IO con los usuarios
- * registrados en la base de datos SQLite para mostrar también los desconectados.
- */
 function getAllUsersList(): UserSession[] {
   const onlineByEmail = new Map<string, UserSession>();
   for (const u of onlineUsers.values()) {
@@ -322,9 +424,6 @@ function getAllUsersList(): UserSession[] {
   return combined;
 }
 
-/**
- * Control anti-spam: limita a un máximo de 5 mensajes cada 3 segundos por socket.
- */
 function isRateLimited(socketId: string): boolean {
   const now = Date.now();
   const recent = (messageTimestamps.get(socketId) || []).filter((t) => now - t < 3000);
@@ -334,18 +433,12 @@ function isRateLimited(socketId: string): boolean {
   return false;
 }
 
-/**
- * Normaliza números de teléfono añadiendo +34 por defecto si son móviles españoles sin prefijo.
- */
 function normalizePhone(raw: string): string {
   const cleaned = raw.replace(/[\s-]/g, '');
   if (/^[67]\d{8}$/.test(cleaned)) return `+34${cleaned}`;
   return cleaned.startsWith('+') ? cleaned : `+${cleaned}`;
 }
 
-/**
- * Valida el destino (correo o teléfono), genera un código de 6 dígitos y lo envía.
- */
 async function processVerificationRequest(rawTarget: string): Promise<{ target: string; channel: 'email' | 'sms' }> {
   const raw = (rawTarget || '').trim().toLowerCase();
   if (!raw) {
@@ -373,7 +466,6 @@ async function processVerificationRequest(rawTarget: string): Promise<{ target: 
   }
 }
 
-// Endpoint HTTP de respaldo para solicitar el código de verificación si el socket aún no conectó
 app.post('/api/send-code', async (req, res) => {
   try {
     const result = await processVerificationRequest(req.body?.target || '');
@@ -384,7 +476,6 @@ app.post('/api/send-code', async (req, res) => {
 });
 
 io.on('connection', (socket) => {
-  // Solicitud de código de seguridad por Socket.IO
   socket.on('auth:send_verification_code', async (data: { target: string }) => {
     try {
       const result = await processVerificationRequest(data?.target || '');
@@ -395,7 +486,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Inicio de sesión por token guardado, contraseña o registro nuevo con verificación
   socket.on('user:login', async (data: { username: string; email: string; password?: string; sessionToken?: string; smsCode?: string; isRegister?: boolean; isReconnect?: boolean; status: UserSession['status']; avatar?: string; publicKey?: string }) => {
     try {
       let dbUser: DbUser | undefined;
@@ -444,7 +534,6 @@ io.on('connection', (socket) => {
         });
       }
 
-      // Evita sesiones duplicadas del mismo usuario si abrió otra pestaña
       for (const [oldId, oldSession] of onlineUsers.entries()) {
         if (oldSession.email === dbUser.email && oldId !== socket.id) {
           onlineUsers.delete(oldId);
@@ -467,7 +556,9 @@ io.on('connection', (socket) => {
 
       onlineUsers.set(socket.id, user);
       socket.emit('user:login_success', { ...user, isReconnect: Boolean(data.isReconnect) });
-      socket.emit('stories:update', getActiveStories());
+      socket.emit('stories:update', getStoriesForViewer(user.email));
+      socket.emit('story:privacy_state', socialState.storyPrivacy[user.email.toLowerCase()] || null);
+      socket.emit('channels:update', socialState.channels);
       io.emit('users:update', getAllUsersList());
 
       if (user.status !== 'offline' && !data.isReconnect) {
@@ -502,7 +593,7 @@ io.on('connection', (socket) => {
       (u) => u.email === data.contactEmail && u.status !== 'offline'
     );
 
-       const formatted = rows.map((r) => ({
+    const formatted = rows.map((r) => ({
       fromId: r.sender_email === me.email ? 'me' : data.contactId,
       senderName: r.sender_name,
       text: r.text,
@@ -512,7 +603,6 @@ io.on('connection', (socket) => {
       timestamp: r.timestamp,
       isDelivered: Boolean((r as { is_read?: number }).is_read) || isContactOnline
     }));
-
     socket.emit('chat:history', { contactId: data.contactId, messages: formatted });
   });
 
@@ -563,7 +653,6 @@ io.on('connection', (socket) => {
       });
     }
 
-    // Confirma al emisor si se entregó en línea (2 checks) o quedó pendiente (1 check)
     socket.emit('chat:delivered', {
       toId: activeReceiver?.id || data.to,
       toEmail: targetEmail,
@@ -593,7 +682,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Indicador de "está escribiendo..."
   socket.on('chat:typing', (data: { to: string; isTyping: boolean }) => {
     const sender = onlineUsers.get(socket.id);
     if (sender && !data.to.startsWith('offline_')) {
@@ -601,7 +689,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Envía un zumbido con límite de 1 cada 8 segundos para evitar abuso
   socket.on('chat:nudge', (data: { to: string }) => {
     const sender = onlineUsers.get(socket.id);
     if (!sender || data.to.startsWith('offline_')) return;
@@ -613,7 +700,6 @@ io.on('connection', (socket) => {
     io.to(data.to).emit('chat:nudge', { fromId: socket.id, senderName: sender.username });
   });
 
-  // Envía un guiño animado
   socket.on('chat:wink', (data: { to: string; winkEmoji: string; winkName: string }) => {
     const sender = onlineUsers.get(socket.id);
     if (sender && !isRateLimited(socket.id) && !data.to.startsWith('offline_')) {
@@ -621,7 +707,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Invitaciones y jugadas de minijuegos (3 en Raya / Damas)
   socket.on('game:invite', (data: { to: string; gameType: 'tictactoe' | 'checkers' }) => {
     const sender = onlineUsers.get(socket.id);
     if (sender && !data.to.startsWith('offline_')) {
@@ -638,7 +723,6 @@ io.on('connection', (socket) => {
     io.to(data.to).emit('game:move', { board: data.board, myTurn: data.nextTurn, winner: data.winner });
   });
 
-  // Creación, salida y mensajería en salas grupales
   socket.on('group:create', (data: { roomId: string; roomName: string; memberIds: string[] }) => {
     const creator = onlineUsers.get(socket.id);
     if (!creator || !Array.isArray(data.memberIds)) return;
@@ -684,7 +768,6 @@ io.on('connection', (socket) => {
     });
   });
 
-  // Señalización WebRTC para llamadas de voz y videollamadas
   socket.on('call:offer', (data: { to: string; offer: unknown; withVideo: boolean }) => {
     const sender = onlineUsers.get(socket.id);
     if (sender && !data.to.startsWith('offline_')) {
@@ -704,10 +787,35 @@ io.on('connection', (socket) => {
     io.to(data.to).emit('call:end', { fromId: socket.id });
   });
 
-  // Publicación de historias temporales (24 horas)
-  socket.on('story:create', (data: { mediaUrl?: string; caption?: string; bgColor?: string }) => {
+  // Guarda la privacidad de estados del usuario y actualiza en tiempo real lo que ve cada contacto
+  socket.on('story:privacy_update', (rule: StoryPrivacyRule) => {
+    const user = onlineUsers.get(socket.id);
+    if (!user || !rule) return;
+    socialState.storyPrivacy[user.email.toLowerCase()] = {
+      mode: rule.mode || 'contacts',
+      excludedEmails: Array.isArray(rule.excludedEmails) ? rule.excludedEmails : [],
+      includedEmails: Array.isArray(rule.includedEmails) ? rule.includedEmails : [],
+      closeFriendsEmails: Array.isArray(rule.closeFriendsEmails) ? rule.closeFriendsEmails : []
+    };
+    saveSocialState();
+    broadcastFilteredStories();
+  });
+
+  // Publicación de historias temporales (24 horas) aplicando privacidad real en el servidor
+  socket.on('story:create', (data: { mediaUrl?: string; caption?: string; bgColor?: string; privacy?: StoryPrivacyRule }) => {
     const user = onlineUsers.get(socket.id);
     if (!user || isRateLimited(socket.id)) return;
+
+    if (data.privacy) {
+      socialState.storyPrivacy[user.email.toLowerCase()] = {
+        mode: data.privacy.mode || 'contacts',
+        excludedEmails: Array.isArray(data.privacy.excludedEmails) ? data.privacy.excludedEmails : [],
+        includedEmails: Array.isArray(data.privacy.includedEmails) ? data.privacy.includedEmails : [],
+        closeFriendsEmails: Array.isArray(data.privacy.closeFriendsEmails) ? data.privacy.closeFriendsEmails : []
+      };
+      saveSocialState();
+    }
+
     createStoryInDb({
       userEmail: user.email,
       username: user.username,
@@ -716,10 +824,95 @@ io.on('connection', (socket) => {
       caption: (data.caption || '').slice(0, 200),
       bgColor: data.bgColor
     });
-    io.emit('stories:update', getActiveStories());
+    broadcastFilteredStories();
   });
 
-  // Limpieza al desconectarse el cliente
+  // =========================================================================
+  // CANALES REALES Y FUNCIONALES DE KOVIO+ (CREAR, SEGUIR Y PUBLICAR)
+  // =========================================================================
+  socket.on('channel:create', (data: { name: string; description?: string }) => {
+    const user = onlineUsers.get(socket.id);
+    if (!user || isRateLimited(socket.id)) return;
+
+    const cleanName = (data?.name || '').trim().slice(0, 42);
+    if (!cleanName) return;
+
+    const gradients = [
+      'from-[#0284c7] to-[#22c55e]',
+      'from-[#0ea5e9] to-[#6366f1]',
+      'from-[#10b981] to-[#059669]',
+      'from-[#0369a1] to-[#14b8a6]'
+    ];
+    const newChannel: KovioChannel = {
+      id: `ch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName,
+      description: (data?.description || `Canal oficial de ${user.username} en Kovio+`).trim().slice(0, 140),
+      ownerEmail: user.email,
+      ownerName: user.username,
+      followers: [user.email],
+      gradient: gradients[socialState.channels.length % gradients.length],
+      posts: [
+        {
+          id: `post_${Date.now()}`,
+          authorName: user.username,
+          text: `📢 ¡Canal "${cleanName}" creado! Bienvenidos todos.`,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        }
+      ]
+    };
+
+    socialState.channels.unshift(newChannel);
+    saveSocialState();
+    io.emit('channels:update', socialState.channels);
+  });
+
+  socket.on('channel:follow', (data: { channelId: string }) => {
+    const user = onlineUsers.get(socket.id);
+    if (!user || !data?.channelId) return;
+
+    const ch = socialState.channels.find((c) => c.id === data.channelId);
+    if (!ch) return;
+
+    const idx = ch.followers.indexOf(user.email);
+    if (idx >= 0) {
+      ch.followers.splice(idx, 1);
+    } else {
+      ch.followers.push(user.email);
+    }
+
+    saveSocialState();
+    io.emit('channels:update', socialState.channels);
+  });
+
+  socket.on('channel:post', (data: { channelId: string; text?: string; mediaUrl?: string }) => {
+    const user = onlineUsers.get(socket.id);
+    if (!user || isRateLimited(socket.id) || !data?.channelId) return;
+
+    const ch = socialState.channels.find((c) => c.id === data.channelId);
+    if (!ch) return;
+
+    // Solo el propietario del canal (o cualquier usuario en el canal oficial si aún no tiene dueño) puede publicar
+    if (ch.ownerEmail !== 'sistema@kovio.app' && ch.ownerEmail !== user.email) return;
+
+    const cleanText = (data.text || '').trim().slice(0, 2000);
+    if (!cleanText && !data.mediaUrl) return;
+
+    ch.posts.push({
+      id: `post_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      authorName: user.username,
+      text: cleanText,
+      mediaUrl: data.mediaUrl,
+      timestamp: `Hoy, ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+    });
+
+    if (ch.posts.length > 100) {
+      ch.posts = ch.posts.slice(-100);
+    }
+
+    saveSocialState();
+    io.emit('channels:update', socialState.channels);
+  });
+
   socket.on('disconnect', () => {
     onlineUsers.delete(socket.id);
     messageTimestamps.delete(socket.id);
@@ -728,7 +921,6 @@ io.on('connection', (socket) => {
   });
 });
 
-// Arranque del servidor HTTP + Socket.IO en el puerto asignado por Railway
 const PORT = Number(process.env.PORT) || 3001;
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 Servidor Kovio+ Messenger en producción corriendo en puerto ${PORT}`);
