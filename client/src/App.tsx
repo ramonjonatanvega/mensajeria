@@ -22,10 +22,6 @@ import { User, Lock, Eye, EyeOff, Smartphone } from 'lucide-react';
 const APP_VERSION = '0.1.4';
 const RAILWAY_URL = ['https://', 'mensajeria-production-da783906', '.up.', 'railway.app'].join('');
 
-/**
- * Genera mediante Web Audio API un efecto vibratorio estilo zumbido clásico de MSN
- * como respaldo si el navegador bloquea o no encuentra el archivo /sounds/nudge.mp3.
- */
 function playSynthMsnNudge() {
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const ctx = new AudioCtx();
@@ -50,9 +46,6 @@ function playSynthMsnNudge() {
   });
 }
 
-/**
- * Reproduce los efectos de sonido de Kovio+ (zumbido, nuevo mensaje, inicio de sesión, guiño o llamada).
- */
 function playMsnSound(type: 'nudge' | 'message' | 'login' | 'wink' | 'call') {
   const soundFiles: Partial<Record<typeof type, string>> = {
     nudge: '/sounds/nudge.mp3',
@@ -84,7 +77,6 @@ function playMsnSound(type: 'nudge' | 'message' | 'login' | 'wink' | 'call') {
 }
 
 export default function App() {
-  // Estados principales de sesión, contactos, grupos, canales y mensajería
   const [socket, setSocket] = useState<Socket | null>(null);
   const [currentUser, setCurrentUser] = useState<Omit<UserSession, 'id'> | null>(null);
   const [users, setUsers] = useState<UserSession[]>([]);
@@ -96,7 +88,6 @@ export default function App() {
   const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({});
   const [inputText, setInputText] = useState('');
 
-  // Privacidad de estados sincronizada con el servidor
   const [storyPrivacy, setStoryPrivacy] = useState<StoryPrivacySettings>({
     mode: 'contacts',
     excludedEmails: [],
@@ -104,7 +95,6 @@ export default function App() {
     closeFriendsEmails: []
   });
 
-  // Estados de interactividad MSN (zumbidos, guiños, juegos y llamadas WebRTC)
   const [isNudging, setIsNudging] = useState(false);
   const [activeWink, setActiveWink] = useState<{ emoji: string; name: string; sender: string } | null>(null);
   const [gameInvite, setGameInvite] = useState<{ fromId: string; senderName: string; gameType: 'tictactoe' | 'checkers' } | null>(null);
@@ -116,7 +106,6 @@ export default function App() {
   const [toastUser, setToastUser] = useState<UserSession | null>(null);
   const [androidUpdate, setAndroidUpdate] = useState<{ version: string; url: string } | null>(null);
 
-  // Estados del formulario de inicio de sesión y registro con verificación
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [dialCode, setDialCode] = useState('+34');
@@ -131,7 +120,6 @@ export default function App() {
   const [loginError, setLoginError] = useState<string | null>(null);
   const [status, setStatus] = useState<UserSession['status']>('online');
 
-  // Referencias mutables para cifrado E2EE y acceso actualizado dentro de eventos Socket.IO
   const e2eeKeysRef = useRef<{ privateKey: CryptoKey; publicKeyJwk: string } | null>(null);
   const peerKeysRef = useRef<Record<string, string>>({});
   const usersRef = useRef<UserSession[]>([]);
@@ -141,7 +129,6 @@ export default function App() {
     incomingCallRef.current = incomingCall;
   }, [incomingCall]);
 
-  // Carga el historial de llamadas y privacidad local de estados para la cuenta activa
   useEffect(() => {
     if (!currentUser?.email) {
       setCallHistory([]);
@@ -162,9 +149,6 @@ export default function App() {
     }
   }, [currentUser?.email, socket]);
 
-  /**
-   * Añade un registro al historial de llamadas (saliente, entrante o perdida) y lo persiste.
-   */
   const appendCallLog = (entry: Omit<CallLogEntry, 'id' | 'timestamp'>) => {
     const ownerEmail = currentUser?.email || (() => {
       try {
@@ -193,9 +177,6 @@ export default function App() {
     });
   };
 
-  /**
-   * Comprueba si el remitente de un evento está en la lista de contactos bloqueados.
-   */
   const isContactBlocked = (senderId: string) => {
     try {
       const blocked: string[] = JSON.parse(localStorage.getItem('kovio_blocked_users') || '[]');
@@ -206,10 +187,6 @@ export default function App() {
     }
   };
 
-  /**
-   * Comprueba al arrancar si existe una nueva versión disponible en GitHub (Android APK)
-   * o mediante el actualizador nativo de escritorio (Tauri).
-   */
   useEffect(() => {
     const verificarActualizacion = async () => {
       const esAndroid = /Android/i.test(navigator.userAgent);
@@ -457,7 +434,11 @@ export default function App() {
 
           return {
             ...m,
-            text: keepDecryptedText,
+            clientMsgId: prevItem?.clientMsgId || m.clientMsgId,
+            sentAtMs: prevItem?.sentAtMs || m.sentAtMs,
+            isEdited: prevItem?.isEdited || m.isEdited,
+            isDeletedForAll: prevItem?.isDeletedForAll || m.isDeletedForAll,
+            text: prevItem?.isDeletedForAll ? '🚫 Se eliminó este mensaje' : (prevItem?.isEdited ? prevItem.text : keepDecryptedText),
             isDelivered: m.isDelivered || Boolean(m.mediaUrl && deliveredUrls.has(m.mediaUrl)) || Boolean(prevItem?.isDelivered),
             isPlayed: m.isPlayed || Boolean(m.mediaUrl && playedUrls.has(m.mediaUrl)) || Boolean(prevItem?.isPlayed)
           };
@@ -477,6 +458,53 @@ export default function App() {
       const privKey = e2eeKeysRef.current?.privateKey || null;
       const plainText = msg.text ? await decryptMessageE2EE(msg.text, privKey, peerPub) : msg.text;
       setMessages((p) => ({ ...p, [msg.fromId]: [...(p[msg.fromId] || []), { ...msg, text: plainText }] }));
+    });
+
+    // Actualiza un mensaje recibido cuando el contacto lo edita dentro de los primeros 5 minutos
+    newSocket.on('chat:message_edited', async (d: { fromId: string; fromEmail?: string; clientMsgId: string; newText: string }) => {
+      const targetContact = d.fromEmail
+        ? usersRef.current.find((u) => u.email === d.fromEmail)
+        : undefined;
+      const chatKey = targetContact?.id || d.fromId;
+      const peerPub = peerKeysRef.current[chatKey] || peerKeysRef.current[d.fromId];
+      const privKey = e2eeKeysRef.current?.privateKey || null;
+      const decryptedEdited = d.newText ? await decryptMessageE2EE(d.newText, privKey, peerPub) : d.newText;
+
+      setMessages((prev) => {
+        const activeKey = prev[chatKey] ? chatKey : d.fromId;
+        const list = prev[activeKey];
+        if (!list) return prev;
+        return {
+          ...prev,
+          [activeKey]: list.map((m) =>
+            m.clientMsgId === d.clientMsgId
+              ? { ...m, text: decryptedEdited, isEdited: true }
+              : m
+          )
+        };
+      });
+    });
+
+    // Marca como eliminado un mensaje cuando el contacto pulsa "Eliminar para todos"
+    newSocket.on('chat:message_deleted', (d: { fromId: string; fromEmail?: string; clientMsgId: string }) => {
+      const targetContact = d.fromEmail
+        ? usersRef.current.find((u) => u.email === d.fromEmail)
+        : undefined;
+      const chatKey = targetContact?.id || d.fromId;
+
+      setMessages((prev) => {
+        const activeKey = prev[chatKey] ? chatKey : d.fromId;
+        const list = prev[activeKey];
+        if (!list) return prev;
+        return {
+          ...prev,
+          [activeKey]: list.map((m) =>
+            m.clientMsgId === d.clientMsgId
+              ? { ...m, text: '🚫 Se eliminó este mensaje', mediaUrl: undefined, mediaType: undefined, isDeletedForAll: true }
+              : m
+          )
+        };
+      });
     });
 
     newSocket.on('chat:delivered', (d: { toId: string; toEmail?: string; clientMsgId?: string; isDelivered: boolean }) => {
@@ -713,9 +741,10 @@ export default function App() {
     if (!targetId || !socket || !currentUser) return;
     const formattedText = payload.text ? parseMsnEmoticons(payload.text) : '';
     const clientMsgId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const sentAtMs = Date.now();
 
     if (selectedGroup) {
-      socket.emit('group:message', { roomId: selectedGroup.id, clientMsgId, ...payload, text: formattedText });
+      socket.emit('group:message', { roomId: selectedGroup.id, clientMsgId, sentAtMs, ...payload, text: formattedText });
     } else if (selectedContact) {
       let wireText = formattedText;
       const peerPub = peerKeysRef.current[selectedContact.id];
@@ -729,6 +758,7 @@ export default function App() {
         to: selectedContact.id,
         toEmail: selectedContact.email,
         clientMsgId,
+        sentAtMs,
         ...payload,
         text: wireText,
         senderPublicKey: myKeys?.publicKeyJwk
@@ -738,6 +768,7 @@ export default function App() {
 
     const myMsg: ChatMessage = {
       clientMsgId,
+      sentAtMs,
       fromId: 'me',
       senderName: currentUser.username,
       text: formattedText,
@@ -749,6 +780,67 @@ export default function App() {
       isDelivered: Boolean(selectedContact && selectedContact.status !== 'offline')
     };
     setMessages((p) => ({ ...p, [targetId]: [...(p[targetId] || []), myMsg] }));
+  };
+
+  /**
+   * Edita un mensaje propio dentro de los primeros 5 minutos y lo cifra E2EE para el contacto.
+   */
+  const handleEditMessage = async (chatId: string, clientMsgId: string, newPlainText: string, sentAtMs?: number) => {
+    const formatted = parseMsnEmoticons(newPlainText.trim());
+    if (!formatted) return;
+
+    setMessages((prev) => ({
+      ...prev,
+      [chatId]: (prev[chatId] || []).map((m) =>
+        m.clientMsgId === clientMsgId ? { ...m, text: formatted, isEdited: true } : m
+      )
+    }));
+
+    if (selectedContact && socket && selectedContact.id === chatId) {
+      let wireText = formatted;
+      const peerPub = peerKeysRef.current[selectedContact.id];
+      const myKeys = e2eeKeysRef.current;
+      if (myKeys && peerPub) {
+        wireText = await encryptMessageE2EE(formatted, myKeys.privateKey, peerPub);
+      }
+      socket.emit('chat:edit_message', {
+        to: selectedContact.id,
+        toEmail: selectedContact.email,
+        clientMsgId,
+        newText: wireText,
+        sentAtMs
+      });
+    }
+  };
+
+  /**
+   * Elimina un mensaje solo para mí ('me') o para todos ('everyone').
+   */
+  const handleDeleteMessage = (chatId: string, msgIndex: number, clientMsgId: string | undefined, scope: 'me' | 'everyone') => {
+    if (scope === 'me') {
+      setMessages((prev) => ({
+        ...prev,
+        [chatId]: (prev[chatId] || []).filter((_, idx) => idx !== msgIndex)
+      }));
+      return;
+    }
+
+    setMessages((prev) => ({
+      ...prev,
+      [chatId]: (prev[chatId] || []).map((m, idx) =>
+        (clientMsgId ? m.clientMsgId === clientMsgId : idx === msgIndex)
+          ? { ...m, text: '🚫 Eliminaste este mensaje', mediaUrl: undefined, mediaType: undefined, isDeletedForAll: true }
+          : m
+      )
+    }));
+
+    if (selectedContact && socket && selectedContact.id === chatId && clientMsgId) {
+      socket.emit('chat:delete_message', {
+        to: selectedContact.id,
+        toEmail: selectedContact.email,
+        clientMsgId
+      });
+    }
   };
 
   const handleSendNudge = () => {
@@ -774,13 +866,11 @@ export default function App() {
       [selectedContact.id]: [...(p[selectedContact.id] || []), { fromId: 'me', senderName: currentUser.username, text: `${winkEmoji} Enviaste un guiño: ${winkName}`, timestamp: '', isSystem: true }]
     }));
   };
-  // Si no hay sesión activa, renderiza la pantalla de inicio de sesión y registro de Kovio+
   if (!currentUser) {
     const isConnected = status !== 'offline';
 
     return (
       <div className="h-full min-h-0 w-full overflow-y-auto flex items-center justify-center p-4 relative bg-gradient-to-b from-[#cdeeff] via-[#e2f5ff] to-[#bfe6fb]">
-        {/* Burbujas decorativas flotantes estilo Frutiger Aero */}
         <div className="absolute top-10 left-14 w-32 h-32 rounded-full bg-white/45 border border-white/90 shadow-[inset_0_6px_16px_rgba(255,255,255,0.95),0_8px_20px_rgba(14,165,233,0.1)] pointer-events-none" />
         <div className="absolute top-28 left-44 w-10 h-10 rounded-full bg-sky-200/40 border border-white pointer-events-none" />
         <div className="absolute bottom-12 right-16 w-40 h-40 rounded-full bg-white/45 border border-white/90 shadow-[inset_0_6px_18px_rgba(255,255,255,0.95),0_8px_24px_rgba(14,165,233,0.12)] pointer-events-none" />
@@ -792,7 +882,6 @@ export default function App() {
           onSubmit={handleLogin}
           className="relative my-auto w-full max-w-[355px] overflow-hidden bg-gradient-to-b from-white via-[#f5fbff] to-[#d9f0fc] backdrop-blur-xl rounded-[38px] shadow-[0_24px_55px_rgba(2,132,199,0.24),inset_0_2px_4px_rgba(255,255,255,1)] border-[2.5px] border-white px-6 py-7 flex flex-col items-center"
         >
-          {/* Ola inferior decorativa de la tarjeta */}
           <svg
             viewBox="0 0 400 140"
             className="absolute bottom-0 inset-x-0 w-full h-36 pointer-events-none opacity-75"
@@ -810,7 +899,6 @@ export default function App() {
             </defs>
           </svg>
 
-          {/* Burbujas y destellos interiores */}
           <div className="absolute top-8 left-7 w-7 h-7 rounded-full bg-gradient-to-br from-white/90 to-sky-200/50 border border-white shadow-xs pointer-events-none" />
           <div className="absolute top-20 left-5 w-3.5 h-3.5 rounded-full bg-white/80 border border-sky-200 pointer-events-none" />
           <div className="absolute top-10 right-6 w-14 h-14 rounded-full bg-gradient-to-br from-white/80 to-sky-200/40 border border-white/90 shadow-xs pointer-events-none" />
@@ -1068,7 +1156,6 @@ export default function App() {
           )}
         </form>
 
-        {/* Modal de actualización disponible para Android */}
         {androidUpdate && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
             <div className="w-full max-w-xs bg-white/95 border-2 border-white rounded-3xl p-5 shadow-2xl text-center space-y-3">
@@ -1104,7 +1191,6 @@ export default function App() {
     );
   }
 
-  // Filtra al usuario actual para no mostrarse a sí mismo en la lista de contactos
   const visibleUsers = users.filter((u) => u.email !== currentUser.email && u.id !== socket?.id);
 
   return (
@@ -1160,7 +1246,6 @@ export default function App() {
         }
       `}</style>
 
-      {/* Burbujas y destellos animados de fondo */}
       <div
         className="absolute top-8 left-8 w-36 h-36 rounded-full bg-white/45 border border-white shadow-[inset_0_6px_18px_rgba(255,255,255,0.95)] pointer-events-none"
         style={{ animation: 'kovioFloatBubble 7s ease-in-out infinite' }}
@@ -1216,6 +1301,7 @@ export default function App() {
           socket?.emit('story:privacy_update', nextRule);
         }}
         onCreateStory={(data) => socket?.emit('story:create', { ...data, privacy: storyPrivacy })}
+        onDeleteStory={(storyId) => socket?.emit('story:delete', { storyId })}
         channels={channels}
         onCreateChannel={(name, description) => socket?.emit('channel:create', { name, description })}
         onFollowChannel={(channelId) => socket?.emit('channel:follow', { channelId })}
@@ -1242,6 +1328,8 @@ export default function App() {
           socket?.emit('user:update', data);
         }}
         onSendMessage={handleSendMessage}
+        onEditMessage={handleEditMessage}
+        onDeleteMessage={handleDeleteMessage}
         onSendNudge={handleSendNudge}
         onSendWink={handleSendWink}
         onInviteGame={(gameType) => {
@@ -1338,7 +1426,6 @@ export default function App() {
         toastUser={toastUser}
       />
 
-      {/* Modal de actualización disponible cuando ya se ha iniciado sesión */}
       {androidUpdate && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
           <div className="w-full max-w-xs bg-white/95 border-2 border-white rounded-3xl p-5 shadow-2xl text-center space-y-3">

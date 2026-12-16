@@ -150,7 +150,6 @@ async function sendRealVerificationSms(toPhone: string, code: string) {
   throw new Error('El servidor no tiene configurado Twilio ni Vonage en Railway para enviar SMS reales.');
 }
 
-// Carpeta persistente para archivos subidos (notas de voz, imágenes, vídeos y documentos)
 const dataBaseDir = process.env.DB_PATH
   ? path.dirname(process.env.DB_PATH)
   : path.join(__dirname, '..');
@@ -249,6 +248,7 @@ export interface UserSession {
   subnick: string;
   nowPlaying: string;
   avatar: string;
+  lastSeen?: number;
   publicKey?: string;
   sessionToken?: string;
 }
@@ -279,12 +279,12 @@ export interface KovioChannel {
   gradient: string;
 }
 
-// Persistencia en disco para reglas de privacidad de estados y canales reales
 const stateFilePath = path.join(dataBaseDir, 'kovio_social_state.json');
 
 interface PersistedSocialState {
   storyPrivacy: Record<string, StoryPrivacyRule>;
   channels: KovioChannel[];
+  lastSeenByEmail: Record<string, number>;
 }
 
 function loadSocialState(): PersistedSocialState {
@@ -293,7 +293,8 @@ function loadSocialState(): PersistedSocialState {
       const parsed = JSON.parse(fs.readFileSync(stateFilePath, 'utf8')) as PersistedSocialState;
       return {
         storyPrivacy: parsed.storyPrivacy || {},
-        channels: Array.isArray(parsed.channels) ? parsed.channels : []
+        channels: Array.isArray(parsed.channels) ? parsed.channels : [],
+        lastSeenByEmail: parsed.lastSeenByEmail || {}
       };
     }
   } catch {
@@ -301,6 +302,7 @@ function loadSocialState(): PersistedSocialState {
   }
   return {
     storyPrivacy: {},
+    lastSeenByEmail: {},
     channels: [
       {
         id: 'ch_kovio_oficial',
@@ -333,17 +335,12 @@ function saveSocialState() {
   }
 }
 
-/**
- * Filtra las historias activas según las reglas de privacidad configuradas
- * por cada autor (Mis contactos, Excepto..., Solo compartir con..., Mejores amigos).
- */
 function getStoriesForViewer(viewerEmail: string) {
   const viewer = (viewerEmail || '').trim().toLowerCase();
   const allStories = getActiveStories();
 
   return allStories.filter((story) => {
     const author = (story.user_email || '').trim().toLowerCase();
-    // El autor siempre ve sus propios estados
     if (author === viewer) return true;
 
     const rule = socialState.storyPrivacy[author];
@@ -362,9 +359,6 @@ function getStoriesForViewer(viewerEmail: string) {
   });
 }
 
-/**
- * Envía a cada usuario conectado únicamente los estados que tiene permiso para ver.
- */
 function broadcastFilteredStories() {
   for (const [sockId, session] of onlineUsers.entries()) {
     io.to(sockId).emit('stories:update', getStoriesForViewer(session.email));
@@ -413,7 +407,8 @@ function getAllUsersList(): UserSession[] {
         status: 'offline',
         subnick: row.subnick || '',
         nowPlaying: row.now_playing || '',
-        avatar: row.avatar || row.username
+        avatar: row.avatar || row.username,
+        lastSeen: socialState.lastSeenByEmail[row.email.toLowerCase()]
       });
     }
   }
@@ -550,6 +545,7 @@ io.on('connection', (socket) => {
         subnick: dbUser.subnick,
         nowPlaying: dbUser.now_playing,
         avatar: dbUser.avatar || dbUser.username,
+        lastSeen: Date.now(),
         publicKey: data.publicKey,
         sessionToken: freshToken
       };
@@ -576,7 +572,13 @@ io.on('connection', (socket) => {
     if (typeof data.subnick === 'string') user.subnick = data.subnick.slice(0, 120);
     if (typeof data.nowPlaying === 'string') user.nowPlaying = data.nowPlaying.slice(0, 120);
     if (typeof data.avatar === 'string') user.avatar = data.avatar;
-    if (data.status) user.status = data.status;
+    if (data.status) {
+      if (data.status === 'offline' && user.status !== 'offline') {
+        socialState.lastSeenByEmail[user.email.toLowerCase()] = Date.now();
+        saveSocialState();
+      }
+      user.status = data.status;
+    }
     if (typeof data.publicKey === 'string') user.publicKey = data.publicKey;
 
     onlineUsers.set(socket.id, user);
@@ -607,7 +609,7 @@ io.on('connection', (socket) => {
   });
 
   // Guarda y reenvía mensajes privados y confirma entrega (1 check -> 2 checks) en tiempo real
-  socket.on('chat:message', (data: { to: string; toEmail?: string; clientMsgId?: string; text?: string; mediaUrl?: string; mediaType?: 'image' | 'drawing' | 'audio' | 'video' | 'file'; fileName?: string; color?: string; senderPublicKey?: string }) => {
+  socket.on('chat:message', (data: { to: string; toEmail?: string; clientMsgId?: string; sentAtMs?: number; text?: string; mediaUrl?: string; mediaType?: 'image' | 'drawing' | 'audio' | 'video' | 'file'; fileName?: string; color?: string; senderPublicKey?: string }) => {
     const sender = onlineUsers.get(socket.id);
     if (!sender || isRateLimited(socket.id)) return;
 
@@ -623,6 +625,7 @@ io.on('connection', (socket) => {
 
     const safeText = (data.text || '').slice(0, 8000);
     const timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const sentAtMs = typeof data.sentAtMs === 'number' ? data.sentAtMs : Date.now();
 
     if (targetEmail) {
       saveMessageToDb({
@@ -641,6 +644,7 @@ io.on('connection', (socket) => {
     if (activeReceiver) {
       io.to(activeReceiver.id).emit('chat:message', {
         clientMsgId: data.clientMsgId,
+        sentAtMs,
         fromId: socket.id,
         senderName: sender.username,
         text: safeText,
@@ -659,6 +663,49 @@ io.on('connection', (socket) => {
       clientMsgId: data.clientMsgId,
       isDelivered: isDeliveredNow
     });
+  });
+
+  // Edita un mensaje en tiempo real si no han pasado más de 5 minutos desde su envío
+  socket.on('chat:edit_message', (data: { to: string; toEmail?: string; clientMsgId: string; newText: string; rawPlainText?: string; sentAtMs?: number }) => {
+    const sender = onlineUsers.get(socket.id);
+    if (!sender || !data?.clientMsgId) return;
+
+    if (typeof data.sentAtMs === 'number' && Date.now() - data.sentAtMs > 5 * 60 * 1000) {
+      return;
+    }
+
+    const receiverBySocket = data.to && !data.to.startsWith('offline_') ? onlineUsers.get(data.to) : undefined;
+    const activeReceiver =
+      receiverBySocket ||
+      (data.toEmail ? Array.from(onlineUsers.values()).find((u) => u.email === data.toEmail) : undefined);
+
+    if (activeReceiver) {
+      io.to(activeReceiver.id).emit('chat:message_edited', {
+        fromId: socket.id,
+        fromEmail: sender.email,
+        clientMsgId: data.clientMsgId,
+        newText: (data.newText || '').slice(0, 8000)
+      });
+    }
+  });
+
+  // Elimina un mensaje para todos en tiempo real
+  socket.on('chat:delete_message', (data: { to: string; toEmail?: string; clientMsgId: string }) => {
+    const sender = onlineUsers.get(socket.id);
+    if (!sender || !data?.clientMsgId) return;
+
+    const receiverBySocket = data.to && !data.to.startsWith('offline_') ? onlineUsers.get(data.to) : undefined;
+    const activeReceiver =
+      receiverBySocket ||
+      (data.toEmail ? Array.from(onlineUsers.values()).find((u) => u.email === data.toEmail) : undefined);
+
+    if (activeReceiver) {
+      io.to(activeReceiver.id).emit('chat:message_deleted', {
+        fromId: socket.id,
+        fromEmail: sender.email,
+        clientMsgId: data.clientMsgId
+      });
+    }
   });
 
   // Notifica al emisor en tiempo real que su nota de voz ha sido reproducida (2 checks azules)
@@ -787,7 +834,6 @@ io.on('connection', (socket) => {
     io.to(data.to).emit('call:end', { fromId: socket.id });
   });
 
-  // Guarda la privacidad de estados del usuario y actualiza en tiempo real lo que ve cada contacto
   socket.on('story:privacy_update', (rule: StoryPrivacyRule) => {
     const user = onlineUsers.get(socket.id);
     if (!user || !rule) return;
@@ -801,7 +847,6 @@ io.on('connection', (socket) => {
     broadcastFilteredStories();
   });
 
-  // Publicación de historias temporales (24 horas) aplicando privacidad real en el servidor
   socket.on('story:create', (data: { mediaUrl?: string; caption?: string; bgColor?: string; privacy?: StoryPrivacyRule }) => {
     const user = onlineUsers.get(socket.id);
     if (!user || isRateLimited(socket.id)) return;
@@ -827,9 +872,14 @@ io.on('connection', (socket) => {
     broadcastFilteredStories();
   });
 
-  // =========================================================================
-  // CANALES REALES Y FUNCIONALES DE KOVIO+ (CREAR, SEGUIR Y PUBLICAR)
-  // =========================================================================
+  // Elimina un estado propio en tiempo real en todos los dispositivos
+  socket.on('story:delete', (data: { storyId: number }) => {
+    const user = onlineUsers.get(socket.id);
+    if (!user || typeof data?.storyId !== 'number') return;
+    db.prepare('DELETE FROM stories WHERE id = ? AND LOWER(user_email) = LOWER(?)').run(data.storyId, user.email);
+    broadcastFilteredStories();
+  });
+
   socket.on('channel:create', (data: { name: string; description?: string }) => {
     const user = onlineUsers.get(socket.id);
     if (!user || isRateLimited(socket.id)) return;
@@ -891,7 +941,6 @@ io.on('connection', (socket) => {
     const ch = socialState.channels.find((c) => c.id === data.channelId);
     if (!ch) return;
 
-    // Solo el propietario del canal (o cualquier usuario en el canal oficial si aún no tiene dueño) puede publicar
     if (ch.ownerEmail !== 'sistema@kovio.app' && ch.ownerEmail !== user.email) return;
 
     const cleanText = (data.text || '').trim().slice(0, 2000);
@@ -913,7 +962,13 @@ io.on('connection', (socket) => {
     io.emit('channels:update', socialState.channels);
   });
 
+  // Guarda la última hora de conexión al desconectarse y actualiza a todos
   socket.on('disconnect', () => {
+    const leavingUser = onlineUsers.get(socket.id);
+    if (leavingUser) {
+      socialState.lastSeenByEmail[leavingUser.email.toLowerCase()] = Date.now();
+      saveSocialState();
+    }
     onlineUsers.delete(socket.id);
     messageTimestamps.delete(socket.id);
     lastNudgeAt.delete(socket.id);

@@ -9,13 +9,13 @@ import { CreateGroupModal } from './CreateGroupModal';
 import { MsnCallPanel } from './MsnCallPanel';
 import { MsnWinkOverlay } from './MsnWinkOverlay';
 import { WhatsappEmojiText } from './WhatsappEmojiText';
-import { MsnStoriesBar, type MsnStory } from './MsnStoriesBar';
+import { MsnStoriesBar, SegmentedStoryRing, type MsnStory } from './MsnStoriesBar';
 import {
   Send, LogOut, ArrowLeft, Music, Camera, Search, UserPlus,
   ChevronDown, ChevronRight, MessageSquare, Phone, Video,
   Palette, List, Mail, Pencil, X, Ban, UserCheck, Mic, Check, CheckCheck,
   PhoneIncoming, PhoneOutgoing, PhoneMissed, Trash2, Lock, Sparkles,
-  Plus, Users, UserX, Heart, Radio, Image as ImageIcon
+  Plus, Users, UserX, Heart, Radio, Image as ImageIcon, MoreVertical
 } from 'lucide-react';
 
 declare global {
@@ -34,6 +34,7 @@ export interface UserSession {
   subnick: string;
   nowPlaying: string;
   avatar: string;
+  lastSeen?: number;
 }
 
 export interface GroupRoom {
@@ -80,6 +81,7 @@ export interface KovioChannel {
 
 export interface ChatMessage {
   clientMsgId?: string;
+  sentAtMs?: number;
   fromId: string;
   senderName: string;
   text: string;
@@ -91,6 +93,8 @@ export interface ChatMessage {
   isSystem?: boolean;
   isDelivered?: boolean;
   isPlayed?: boolean;
+  isEdited?: boolean;
+  isDeletedForAll?: boolean;
 }
 
 export const STATUS_COLORS = {
@@ -107,6 +111,44 @@ export const STATUS_LABELS = {
   offline: 'Sin conexión'
 };
 
+/**
+ * Formatea el estado de presencia estilo WhatsApp para la cabecera del chat:
+ * - "En línea" (o "Ocupado" / "Ausente") si está conectado.
+ * - "últ. vez hoy a las XX:XX" o "últ. vez ayer a las XX:XX" si está desconectado.
+ */
+function formatPresenceHeader(contact: UserSession): { label: string; isOnline: boolean } {
+  if (contact.status !== 'offline') {
+    return {
+      label: contact.status === 'online' ? 'En línea' : STATUS_LABELS[contact.status],
+      isOnline: true
+    };
+  }
+  if (!contact.lastSeen) {
+    return { label: 'Sin conexión', isOnline: false };
+  }
+  const seenDate = new Date(contact.lastSeen);
+  const now = new Date();
+  const timePart = seenDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+  const isToday =
+    seenDate.getDate() === now.getDate() &&
+    seenDate.getMonth() === now.getMonth() &&
+    seenDate.getFullYear() === now.getFullYear();
+
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  const isYesterday =
+    seenDate.getDate() === yesterday.getDate() &&
+    seenDate.getMonth() === yesterday.getMonth() &&
+    seenDate.getFullYear() === yesterday.getFullYear();
+
+  if (isToday) return { label: `últ. vez hoy a las ${timePart}`, isOnline: false };
+  if (isYesterday) return { label: `últ. vez ayer a las ${timePart}`, isOnline: false };
+
+  const datePart = seenDate.toLocaleDateString('es-ES', { day: 'numeric', month: 'short' });
+  return { label: `últ. vez ${datePart} a las ${timePart}`, isOnline: false };
+}
+
 interface ChatPanelProps {
   socket: Socket | null;
   currentUser: Omit<UserSession, 'id'>;
@@ -115,6 +157,7 @@ interface ChatPanelProps {
   storyPrivacy: StoryPrivacySettings;
   onUpdateStoryPrivacy: (rule: StoryPrivacySettings) => void;
   onCreateStory: (data: { mediaUrl?: string; caption?: string; bgColor?: string }) => void;
+  onDeleteStory: (storyId: number) => void;
   channels: KovioChannel[];
   onCreateChannel: (name: string, description: string) => void;
   onFollowChannel: (channelId: string) => void;
@@ -131,6 +174,8 @@ interface ChatPanelProps {
   setInputText: React.Dispatch<React.SetStateAction<string>>;
   onUpdateProfile: (data: Partial<UserSession>) => void;
   onSendMessage: (payload: { text?: string; mediaUrl?: string; mediaType?: 'image' | 'drawing' | 'audio' | 'video' | 'file'; fileName?: string; color?: string }) => void;
+  onEditMessage: (chatId: string, clientMsgId: string, newPlainText: string, sentAtMs?: number) => void;
+  onDeleteMessage: (chatId: string, msgIndex: number, clientMsgId: string | undefined, scope: 'me' | 'everyone') => void;
   onSendNudge: () => void;
   onSendWink: (emoji: string, name: string) => void;
   onInviteGame: (gameType: 'tictactoe' | 'checkers') => void;
@@ -155,11 +200,6 @@ interface ChatPanelProps {
   toastUser: UserSession | null;
 }
 
-/**
- * Burbuja de nota de voz estilo Kovio+ / WhatsApp:
- * - Fondo celeste uniforme sin recuadros grises.
- * - Impide la descarga del audio y añade botón rápido de velocidad (1x / 1.5x / 2x).
- */
 function KovioAudioBubble({
   msg,
   socket,
@@ -280,11 +320,11 @@ function KovioBotAvatar({ name, className }: { name: string; className: string }
 
 export function ChatPanel(props: ChatPanelProps) {
   const {
-    socket, currentUser, otherUsers, stories, storyPrivacy, onUpdateStoryPrivacy, onCreateStory,
+    socket, currentUser, otherUsers, stories, storyPrivacy, onUpdateStoryPrivacy, onCreateStory, onDeleteStory,
     channels, onCreateChannel, onFollowChannel, onPostChannel,
     selectedContact, setSelectedContact, groups, selectedGroup, setSelectedGroup,
     onCreateGroup, onDeleteGroup, messages, inputText, setInputText,
-    onUpdateProfile, onSendMessage, onSendNudge, onSendWink, onInviteGame,
+    onUpdateProfile, onSendMessage, onEditMessage, onDeleteMessage, onSendNudge, onSendWink, onInviteGame,
     activeGame, onCloseGame, gameInvite, onAcceptGame, onDeclineGame,
     incomingCall, activeCall, callHistory, onClearCallHistory, onCallFromHistory,
     onStartCall, onAcceptCall, onDeclineCall,
@@ -304,7 +344,7 @@ export function ChatPanel(props: ChatPanelProps) {
   const [editingPrivacyList, setEditingPrivacyList] = useState<'except' | 'only' | 'close_friends' | null>(null);
   const [privacySearch, setPrivacySearch] = useState('');
 
-  // Estados de Canales reales (canal abierto a la derecha, modal crear canal y entrada de publicación)
+  // Estados de Canales reales
   const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
   const [showCreateChannelModal, setShowCreateChannelModal] = useState(false);
   const [newChannelName, setNewChannelName] = useState('');
@@ -312,12 +352,19 @@ export function ChatPanel(props: ChatPanelProps) {
   const [channelPostText, setChannelPostText] = useState('');
   const channelPhotoInputRef = useRef<HTMLInputElement>(null);
 
+  // Menú contextual de mensajes (Editar <= 5 min, Eliminar para mí / Eliminar para todos)
+  const [openMsgMenuIdx, setOpenMsgMenuIdx] = useState<number | null>(null);
+  const [editingMessage, setEditingMessage] = useState<{
+    clientMsgId: string;
+    text: string;
+    sentAtMs?: number;
+  } | null>(null);
+
   const selectedChannel = useMemo(
     () => channels.find((c) => c.id === selectedChannelId) || null,
     [channels, selectedChannelId]
   );
 
-  // Estados de interfaz visual (paneles, temas, filtros y vista compacta)
   const [showDrawing, setShowDrawing] = useState(false);
   const [showGroupModal, setShowGroupModal] = useState(false);
   const [showAvatarMenu, setShowAvatarMenu] = useState(false);
@@ -403,6 +450,11 @@ export function ChatPanel(props: ChatPanelProps) {
   const isSelectedContactBlocked = selectedContact ? blockedUsers.includes(selectedContact.email) : false;
 
   useEffect(() => {
+    setOpenMsgMenuIdx(null);
+    setEditingMessage(null);
+  }, [activeTargetId]);
+
+  useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, activeTargetId, selectedChannel?.posts.length]);
 
@@ -455,7 +507,6 @@ export function ChatPanel(props: ChatPanelProps) {
     );
   }, [searchQuery, callHistory]);
 
-  // Estados de otros contactos (nunca duplica el propio estado del usuario conectado)
   const recentContactStories = useMemo(() => {
     const myEmail = currentUser.email.trim().toLowerCase();
     const myNick = currentUser.username.trim().toLowerCase();
@@ -607,7 +658,7 @@ export function ChatPanel(props: ChatPanelProps) {
             </div>
           </div>
 
-          {/* Barra de acciones rápidas (correo, nuevo grupo, tema y vista compacta) */}
+          {/* Barra de acciones rápidas */}
           <div className="mt-2.5 pt-1.5 border-t border-white/25 flex items-center gap-2">
             <button type="button" onClick={() => alert(`Bandeja de correo de ${currentUser.email}: 0 mensajes sin leer.`)} title="Correo Kovio+" className="p-1 hover:bg-white/20 rounded cursor-pointer"><Mail className="w-4 h-4" /></button>
             <button type="button" onClick={() => setShowGroupModal(true)} title="Crear Chat Grupal" className="p-1 hover:bg-white/20 rounded cursor-pointer"><UserPlus className="w-4 h-4" /></button>
@@ -616,12 +667,13 @@ export function ChatPanel(props: ChatPanelProps) {
           </div>
         </div>
 
-        {/* Creador y Visor de estados (sin la tira horizontal redundante arriba) */}
+        {/* Creador y Visor de estados con botón Eliminar (⋮) integrado */}
         <MsnStoriesBar
           hideStrip={true}
           currentUser={currentUser}
           stories={stories}
           onCreateStory={onCreateStory}
+          onDeleteStory={onDeleteStory}
           externalCreatorMode={externalCreatorMode}
           externalViewEmail={externalViewEmail}
           onExternalHandled={() => {
@@ -704,11 +756,10 @@ export function ChatPanel(props: ChatPanelProps) {
         </div>
 
         {/* ===================================================================== */}
-        {/* PESTAÑA 2: NOVEDADES (ESTADOS + CANDADO PRIVACIDAD + CANALES REALES)  */}
+        {/* PESTAÑA 2: NOVEDADES (ESTADOS CON ARO SEGMENTADO + PRIVACIDAD + CANALES) */}
         {/* ===================================================================== */}
         {sidebarTab === 'updates' ? (
           <div className="p-3 flex-1 min-h-0 overflow-y-auto space-y-3 bg-gradient-to-b from-[#f4fbff] via-white to-[#f0fdf4] relative">
-            {/* Cabecera Novedades + Candado 🔒 de Privacidad */}
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-black text-sky-950 tracking-tight">Novedades</h3>
               <button
@@ -725,7 +776,7 @@ export function ChatPanel(props: ChatPanelProps) {
               </button>
             </div>
 
-            {/* Bloque Estados: "Añadir estado / ¿Cómo te sientes?" */}
+            {/* Bloque Estados con Aro Segmentado estilo WhatsApp */}
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-extrabold text-sky-900">Estados</span>
@@ -750,14 +801,12 @@ export function ChatPanel(props: ChatPanelProps) {
                       setExternalCreatorMode('text');
                     }
                   }}
-                  title={myOwnStories.length > 0 ? 'Ver mis estados publicados' : 'Publicar mi primer estado'}
+                  title={myOwnStories.length > 0 ? 'Ver mis estados publicados (puedes eliminarlos dentro)' : 'Publicar mi primer estado'}
                   className="relative shrink-0 cursor-pointer"
                 >
-                  <div className={`p-0.5 rounded-full ${myOwnStories.length > 0 ? 'bg-gradient-to-tr from-[#22c55e] to-[#0ea5e9]' : 'border border-sky-200'}`}>
-                    <div className="bg-white p-0.5 rounded-full">
-                      {renderAvatar(currentUser, 'w-10 h-10 rounded-full')}
-                    </div>
-                  </div>
+                  <SegmentedStoryRing count={myOwnStories.length} size={52}>
+                    {renderAvatar(currentUser, 'w-full h-full rounded-full')}
+                  </SegmentedStoryRing>
                   <span
                     onClick={(e) => {
                       e.stopPropagation();
@@ -784,7 +833,7 @@ export function ChatPanel(props: ChatPanelProps) {
                   </p>
                   <p className="text-[11px] text-slate-500 truncate">
                     {myOwnStories.length > 0
-                      ? `${myOwnStories.length} publicado(s) · Toca para ver`
+                      ? `${myOwnStories.length} estado(s) · Toca para ver o borrar`
                       : '¿Cómo te sientes?'}
                   </p>
                 </div>
@@ -809,7 +858,7 @@ export function ChatPanel(props: ChatPanelProps) {
                 </div>
               </div>
 
-              {/* Lista vertical "Recientes" (solo estados de contactos permitidos por privacidad) */}
+              {/* Lista vertical "Recientes" con Aro Segmentado según la cantidad de estados */}
               <div className="pt-1">
                 <p className="text-[11px] font-bold text-slate-400 uppercase tracking-wider px-1 mb-1.5">
                   Recientes ({recentContactStories.length})
@@ -835,10 +884,10 @@ export function ChatPanel(props: ChatPanelProps) {
                           onClick={() => setExternalViewEmail(latest.user_email)}
                           className="w-full flex items-center gap-2.5 p-2 rounded-2xl bg-white/85 hover:bg-sky-50 border border-sky-100/80 text-left transition cursor-pointer group"
                         >
-                          <div className="p-0.5 rounded-full bg-gradient-to-tr from-[#22c55e] via-emerald-400 to-[#0ea5e9] group-hover:scale-105 transition-transform shrink-0">
-                            <div className="bg-white p-0.5 rounded-full">
-                              {renderAvatar({ username: latest.username, avatar: latest.avatar }, 'w-10 h-10 rounded-full')}
-                            </div>
+                          <div className="group-hover:scale-105 transition-transform shrink-0">
+                            <SegmentedStoryRing count={userStories.length} size={50}>
+                              {renderAvatar({ username: latest.username, avatar: latest.avatar }, 'w-full h-full rounded-full')}
+                            </SegmentedStoryRing>
                           </div>
                           <div className="min-w-0 flex-1">
                             <p className="text-xs font-extrabold text-slate-800 truncate">{latest.username}</p>
@@ -1116,7 +1165,7 @@ export function ChatPanel(props: ChatPanelProps) {
                           </div>
                           {!compactView && (
                             <div className="text-[11px] text-gray-500 truncate">
-                              {isBlocked ? 'Contacto bloqueado' : (c.nowPlaying ? `🎵 ${c.nowPlaying}` : (c.subnick || STATUS_LABELS[c.status]))}
+                              {isBlocked ? 'Contacto bloqueado' : (c.nowPlaying ? `🎵 ${c.nowPlaying}` : (c.subnick || formatPresenceHeader(c).label))}
                             </div>
                           )}
                         </div>
@@ -1180,7 +1229,6 @@ export function ChatPanel(props: ChatPanelProps) {
               </button>
             </div>
 
-            {/* Publicaciones del canal en tiempo real */}
             <div className="flex-1 min-h-0 p-4 overflow-y-auto space-y-3 bg-gradient-to-b from-[#f5fbff] to-white">
               <div className="mx-auto max-w-md px-3.5 py-2 rounded-2xl bg-sky-50 border border-sky-200/80 text-center">
                 <p className="text-[11px] text-sky-900 font-medium">
@@ -1214,7 +1262,6 @@ export function ChatPanel(props: ChatPanelProps) {
               <div ref={messagesEndRef} />
             </div>
 
-            {/* Barra de publicación (disponible para el administrador del canal o canal oficial) */}
             {(selectedChannel.ownerEmail === currentUser.email || selectedChannel.ownerEmail === 'sistema@kovio.app') ? (
               <form
                 onSubmit={(e) => {
@@ -1272,7 +1319,7 @@ export function ChatPanel(props: ChatPanelProps) {
           </>
         ) : activeTargetId ? (
           <>
-            {/* Cabecera del chat activo (contacto individual o sala grupal) */}
+            {/* Cabecera del chat activo con indicador "En línea" o "últ. vez hoy a las..." */}
             <div className="p-2 md:p-2.5 bg-gradient-to-b from-sky-100 to-sky-50 border-b border-sky-200 flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
                 <button
@@ -1292,22 +1339,37 @@ export function ChatPanel(props: ChatPanelProps) {
                       <p className="text-xs text-sky-700 truncate">Participantes: {selectedGroup.members.join(', ')}</p>
                     </div>
                   </>
-                ) : selectedContact && (
-                  <>
-                    <div className={`p-0.5 rounded-lg border-2 msn-avatar-frame shrink-0 ${STATUS_COLORS[selectedContact.status]}`}>
-                      {renderAvatar(selectedContact, 'w-9 h-9 md:w-11 md:h-11')}
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <MsnStatusGem status={selectedContact.status} />
-                        <h2 className="font-bold text-gray-800 text-sm truncate">{selectedContact.username}</h2>
+                ) : selectedContact && (() => {
+                  const presence = formatPresenceHeader(selectedContact);
+                  return (
+                    <>
+                      <div className={`p-0.5 rounded-lg border-2 msn-avatar-frame shrink-0 ${STATUS_COLORS[selectedContact.status]}`}>
+                        {renderAvatar(selectedContact, 'w-9 h-9 md:w-11 md:h-11')}
                       </div>
-                      <p className="text-xs text-gray-500 truncate">
-                        {selectedContact.nowPlaying ? `🎵 ${selectedContact.nowPlaying}` : selectedContact.subnick}
-                      </p>
-                    </div>
-                  </>
-                )}
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <MsnStatusGem status={selectedContact.status} />
+                          <h2 className="font-bold text-gray-800 text-sm truncate">{selectedContact.username}</h2>
+                        </div>
+                        <div className="flex items-center gap-1.5 text-[11px] truncate">
+                          {typingUser ? (
+                            <span className="font-bold text-[#059669] animate-pulse">escribiendo...</span>
+                          ) : (
+                            <span className={`font-semibold flex items-center gap-1 ${presence.isOnline ? 'text-[#059669]' : 'text-slate-500'}`}>
+                              {presence.isOnline && <span className="w-2 h-2 rounded-full bg-[#22c55e] inline-block shadow-[0_0_5px_#22c55e]" />}
+                              {presence.label}
+                            </span>
+                          )}
+                          {(selectedContact.nowPlaying || selectedContact.subnick) && (
+                            <span className="text-slate-400 truncate hidden sm:inline">
+                              · {selectedContact.nowPlaying ? `🎵 ${selectedContact.nowPlaying}` : selectedContact.subnick}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
 
               {selectedGroup && (
@@ -1413,7 +1475,11 @@ export function ChatPanel(props: ChatPanelProps) {
               />
             )}
 
-            <div className="flex-1 min-h-0 flex overflow-hidden bg-white">
+            {/* Historial de mensajes con menú ⋮ (Editar <= 5 min, Eliminar para mí / Eliminar para todos) */}
+            <div
+              onClick={() => openMsgMenuIdx !== null && setOpenMsgMenuIdx(null)}
+              className="flex-1 min-h-0 flex overflow-hidden bg-white"
+            >
               <div className="flex-1 min-h-0 p-3 md:p-4 overflow-y-auto space-y-3">
                 {selectedContact && (
                   <div className="mx-auto max-w-md my-1 px-3.5 py-2 rounded-2xl bg-gradient-to-r from-[#fef9c3]/90 via-[#e0f2fe]/90 to-[#dcfce7]/90 border border-sky-200/80 shadow-xs text-center backdrop-blur-xs">
@@ -1423,76 +1489,162 @@ export function ChatPanel(props: ChatPanelProps) {
                   </div>
                 )}
 
-                {(messages[activeTargetId] || []).map((msg, i) => (
-                  <div key={msg.clientMsgId || `${msg.timestamp}-${i}`} className="text-sm">
-                    {msg.isSystem ? (
-                      <div className="py-1 px-3 bg-amber-50 border border-amber-200 rounded text-amber-800 text-xs font-semibold text-center">
-                        {msg.text}
-                      </div>
-                    ) : (
-                      <div>
-                        <div className="inline-flex items-center gap-1.5 flex-wrap">
-                          <span className={`font-bold text-xs ${msg.fromId === 'me' ? 'text-sky-700' : 'text-emerald-700'}`}>
-                            {msg.senderName} dice:
-                          </span>
-                          <span className="text-[10px] text-gray-400">{msg.timestamp}</span>
+                {(messages[activeTargetId] || []).map((msg, i) => {
+                  const isMine = msg.fromId === 'me';
+                  const withinFiveMinutes = Boolean(
+                    isMine &&
+                    msg.text &&
+                    !msg.mediaUrl &&
+                    !msg.isDeletedForAll &&
+                    msg.clientMsgId &&
+                    msg.sentAtMs &&
+                    Date.now() - msg.sentAtMs <= 5 * 60 * 1000
+                  );
 
-                          {msg.fromId === 'me' && !selectedGroup && msg.mediaType !== 'audio' && (
-                            <span
-                              className="inline-flex items-center"
-                              title={msg.isDelivered ? 'Entregado (en línea)' : 'Enviado (contacto desconectado)'}
-                            >
-                              {msg.isDelivered ? (
-                                <CheckCheck className="w-3.5 h-3.5 text-[#0284c7]" />
-                              ) : (
-                                <Check className="w-3.5 h-3.5 text-slate-400" />
-                              )}
+                  return (
+                    <div key={msg.clientMsgId || `${msg.timestamp}-${i}`} className="text-sm group relative">
+                      {msg.isSystem ? (
+                        <div className="py-1 px-3 bg-amber-50 border border-amber-200 rounded text-amber-800 text-xs font-semibold text-center">
+                          {msg.text}
+                        </div>
+                      ) : (
+                        <div className="relative pr-6">
+                          <div className="inline-flex items-center gap-1.5 flex-wrap">
+                            <span className={`font-bold text-xs ${isMine ? 'text-sky-700' : 'text-emerald-700'}`}>
+                              {msg.senderName} dice:
                             </span>
+                            <span className="text-[10px] text-gray-400">{msg.timestamp}</span>
+
+                            {msg.isEdited && !msg.isDeletedForAll && (
+                              <span className="text-[10px] italic text-slate-400">(editado)</span>
+                            )}
+
+                            {isMine && !selectedGroup && msg.mediaType !== 'audio' && !msg.isDeletedForAll && (
+                              <span
+                                className="inline-flex items-center"
+                                title={msg.isDelivered ? 'Entregado (en línea)' : 'Enviado (contacto desconectado)'}
+                              >
+                                {msg.isDelivered ? (
+                                  <CheckCheck className="w-3.5 h-3.5 text-[#0284c7]" />
+                                ) : (
+                                  <Check className="w-3.5 h-3.5 text-slate-400" />
+                                )}
+                              </span>
+                            )}
+
+                            {/* Botón ⋮ de opciones del mensaje (Editar <= 5 min / Eliminar) */}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setOpenMsgMenuIdx((prev) => (prev === i ? null : i));
+                              }}
+                              title="Opciones del mensaje"
+                              className="opacity-70 md:opacity-0 md:group-hover:opacity-100 focus:opacity-100 p-0.5 rounded-full hover:bg-sky-100 text-slate-400 hover:text-sky-700 transition cursor-pointer"
+                            >
+                              <MoreVertical className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+
+                          {/* Menú desplegable de acciones sobre el mensaje */}
+                          {openMsgMenuIdx === i && (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className="mt-1 mb-1.5 inline-flex flex-col w-48 bg-white/95 backdrop-blur-md border border-sky-200 rounded-2xl shadow-xl py-1 z-30 text-xs overflow-hidden"
+                            >
+                              {withinFiveMinutes && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenMsgMenuIdx(null);
+                                    setEditingMessage({
+                                      clientMsgId: msg.clientMsgId!,
+                                      text: msg.text,
+                                      sentAtMs: msg.sentAtMs
+                                    });
+                                    setInputText(msg.text);
+                                  }}
+                                  className="px-3 py-1.5 text-left hover:bg-sky-50 text-[#0284c7] font-bold flex items-center gap-2 cursor-pointer"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" /> Editar mensaje
+                                </button>
+                              )}
+
+                              {isMine && !msg.isDeletedForAll && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenMsgMenuIdx(null);
+                                    onDeleteMessage(activeTargetId, i, msg.clientMsgId, 'everyone');
+                                  }}
+                                  className="px-3 py-1.5 text-left hover:bg-red-50 text-red-600 font-bold flex items-center gap-2 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" /> Eliminar para todos
+                                </button>
+                              )}
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setOpenMsgMenuIdx(null);
+                                  onDeleteMessage(activeTargetId, i, msg.clientMsgId, 'me');
+                                }}
+                                className="px-3 py-1.5 text-left hover:bg-slate-100 text-slate-600 font-semibold flex items-center gap-2 cursor-pointer border-t border-slate-100"
+                              >
+                                <Trash2 className="w-3.5 h-3.5 text-slate-400" /> Eliminar para mí
+                              </button>
+                            </div>
+                          )}
+
+                          {msg.isDeletedForAll ? (
+                            <p className="ml-2 mt-0.5 text-xs italic text-slate-400">{msg.text}</p>
+                          ) : (
+                            <>
+                              {msg.text && <WhatsappEmojiText text={msg.text} color={msg.color} />}
+
+                              {msg.mediaUrl && (msg.mediaType === 'image' || msg.mediaType === 'drawing') && (
+                                <img
+                                  src={msg.mediaUrl}
+                                  alt="Adjunto"
+                                  className="mt-1 ml-2 max-w-xs max-h-48 rounded-lg border border-sky-200 shadow-sm bg-white"
+                                />
+                              )}
+
+                              {msg.mediaUrl && msg.mediaType === 'audio' && (
+                                <KovioAudioBubble
+                                  msg={msg}
+                                  socket={socket}
+                                  selectedContact={selectedContact}
+                                />
+                              )}
+
+                              {msg.mediaUrl && msg.mediaType === 'video' && (
+                                <video
+                                  controls
+                                  playsInline
+                                  src={msg.mediaUrl}
+                                  className="mt-1.5 ml-2 max-w-xs sm:max-w-sm max-h-64 rounded-xl border border-sky-200 shadow-md bg-black"
+                                />
+                              )}
+
+                              {msg.mediaUrl && msg.mediaType === 'file' && (
+                                <a
+                                  href={msg.mediaUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  download={msg.fileName || 'archivo'}
+                                  className="mt-1.5 ml-2 inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 border border-sky-200 text-xs font-bold text-sky-900 shadow-2xs transition"
+                                >
+                                  📎 <span>{msg.fileName || 'Descargar archivo adjunto'}</span>
+                                </a>
+                              )}
+                            </>
                           )}
                         </div>
-
-                        {msg.text && <WhatsappEmojiText text={msg.text} color={msg.color} />}
-
-                        {msg.mediaUrl && (msg.mediaType === 'image' || msg.mediaType === 'drawing') && (
-                          <img
-                            src={msg.mediaUrl}
-                            alt="Adjunto"
-                            className="mt-1 ml-2 max-w-xs max-h-48 rounded-lg border border-sky-200 shadow-sm bg-white"
-                          />
-                        )}
-
-                        {msg.mediaUrl && msg.mediaType === 'audio' && (
-                          <KovioAudioBubble
-                            msg={msg}
-                            socket={socket}
-                            selectedContact={selectedContact}
-                          />
-                        )}
-
-                        {msg.mediaUrl && msg.mediaType === 'video' && (
-                          <video
-                            controls
-                            playsInline
-                            src={msg.mediaUrl}
-                            className="mt-1.5 ml-2 max-w-xs sm:max-w-sm max-h-64 rounded-xl border border-sky-200 shadow-md bg-black"
-                          />
-                        )}
-
-                        {msg.mediaUrl && msg.mediaType === 'file' && (
-                          <a
-                            href={msg.mediaUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            download={msg.fileName || 'archivo'}
-                            className="mt-1.5 ml-2 inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 border border-sky-200 text-xs font-bold text-sky-900 shadow-2xs transition"
-                          >
-                            📎 <span>{msg.fileName || 'Descargar archivo adjunto'}</span>
-                          </a>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                ))}
+                      )}
+                    </div>
+                  );
+                })}
 
                 {selectedContact && !isSelectedContactBlocked && typingUser && (
                   <p className="text-xs text-gray-400 italic">{typingUser} está escribiendo...</p>
@@ -1554,13 +1706,47 @@ export function ChatPanel(props: ChatPanelProps) {
                   />
                 </div>
 
+                {/* Banner activo cuando estás editando un mensaje (< 5 min) */}
+                {editingMessage && (
+                  <div className="px-3 py-1.5 bg-sky-100/90 border-t border-sky-200 flex items-center justify-between text-xs shrink-0">
+                    <div className="min-w-0 flex items-center gap-1.5 text-[#0369a1]">
+                      <Pencil className="w-3.5 h-3.5 shrink-0" />
+                      <span className="font-bold truncate">Editando mensaje:</span>
+                      <span className="text-slate-600 truncate">{editingMessage.text}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingMessage(null);
+                        setInputText('');
+                      }}
+                      className="p-1 text-slate-500 hover:text-red-600 cursor-pointer shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    if (inputText.trim()) {
-                      onSendMessage({ text: inputText, color: textColor });
+                    if (!inputText.trim()) return;
+
+                    if (editingMessage) {
+                      if (editingMessage.sentAtMs && Date.now() - editingMessage.sentAtMs > 5 * 60 * 1000) {
+                        alert('Ya han pasado más de 5 minutos; este mensaje ya no se puede editar.');
+                        setEditingMessage(null);
+                        setInputText('');
+                        return;
+                      }
+                      onEditMessage(activeTargetId, editingMessage.clientMsgId, inputText, editingMessage.sentAtMs);
+                      setEditingMessage(null);
                       setInputText('');
+                      return;
                     }
+
+                    onSendMessage({ text: inputText, color: textColor });
+                    setInputText('');
                   }}
                   className="p-2 md:p-3 bg-white border-t border-sky-200 flex items-center gap-1.5 md:gap-2 shrink-0"
                 >
@@ -1572,7 +1758,7 @@ export function ChatPanel(props: ChatPanelProps) {
                       const trimmed = val.trim();
                       const isSingleEmoji = /^(\p{Emoji_Presentation}|\p{Extended_Pictographic})(\uFE0F|\u200D(\p{Emoji_Presentation}|\p{Extended_Pictographic}))*$/u.test(trimmed);
 
-                      if (inputText === '' && isSingleEmoji) {
+                      if (!editingMessage && inputText === '' && isSingleEmoji) {
                         onSendMessage({ text: trimmed, color: textColor });
                         setInputText('');
                         if (selectedContact) onTyping(false);
@@ -1583,14 +1769,22 @@ export function ChatPanel(props: ChatPanelProps) {
                       if (selectedContact) onTyping(val.length > 0);
                     }}
                     style={{ color: textColor }}
-                    placeholder="Escribe un mensaje..."
+                    placeholder={editingMessage ? 'Edita tu mensaje...' : 'Escribe un mensaje...'}
                     className="flex-1 min-w-0 px-3 py-2 text-sm border border-sky-300 rounded-full md:rounded-lg focus:outline-none focus:border-sky-500"
                   />
                   <button
                     type="submit"
                     className="px-3.5 py-2 msn-btn-glossy text-sky-950 font-bold text-sm rounded-full md:rounded-lg flex items-center gap-1 shrink-0 cursor-pointer"
                   >
-                    <Send className="w-4 h-4" /> <span>Enviar</span>
+                    {editingMessage ? (
+                      <>
+                        <Check className="w-4 h-4" /> <span>Guardar</span>
+                      </>
+                    ) : (
+                      <>
+                        <Send className="w-4 h-4" /> <span>Enviar</span>
+                      </>
+                    )}
                   </button>
                 </form>
               </>
@@ -1610,9 +1804,7 @@ export function ChatPanel(props: ChatPanelProps) {
         )}
       </div>
 
-      {/* ===================================================================== */}
-      {/* MODAL CREAR CANAL REAL EN KOVIO+                                      */}
-      {/* ===================================================================== */}
+      {/* MODAL CREAR CANAL REAL EN KOVIO+ */}
       {showCreateChannelModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3">
           <form
@@ -1671,9 +1863,7 @@ export function ChatPanel(props: ChatPanelProps) {
         </div>
       )}
 
-      {/* ===================================================================== */}
       {/* MODAL DE PRIVACIDAD DE ESTADOS (CANDADO 🔒) SINCRONIZADO CON SERVIDOR */}
-      {/* ===================================================================== */}
       {showStoryPrivacyModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3">
           <div className="w-full max-w-md bg-gradient-to-b from-white via-[#f5fbff] to-[#e6f7ff] border-2 border-white rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[85dvh]">
