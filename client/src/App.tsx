@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect, useRef } from 'react';
+﻿import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { io, Socket } from 'socket.io-client';
 import { check } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
@@ -19,8 +19,70 @@ import { getOrCreateE2EEKeys, encryptMessageE2EE, decryptMessageE2EE } from './u
 import { COUNTRY_DIAL_CODES } from './utils/countryCodes';
 import { User, Lock, Eye, EyeOff, Smartphone } from 'lucide-react';
 
-const APP_VERSION = '0.1.4';
+declare global {
+  interface Window {
+    KovioNative?: {
+      updateBadge: (totalCount: number) => void;
+      showNotification: (title: string, body: string, isCall: boolean, totalBadge: number) => void;
+    };
+  }
+}
+
+const APP_VERSION = '0.1.5';
 const RAILWAY_URL = ['https://', 'mensajeria-production-da783906', '.up.', 'railway.app'].join('');
+
+/**
+ * Actualiza el numerito (badge) en el icono de la APK de Android y en navegadores compatibles.
+ */
+function syncAppIconBadge(totalCount: number) {
+  const safeTotal = Math.max(0, totalCount);
+  try {
+    if (window.KovioNative && typeof window.KovioNative.updateBadge === 'function') {
+      window.KovioNative.updateBadge(safeTotal);
+    }
+  } catch {
+    // Ignorar fuera de Android WebView
+  }
+  try {
+    const nav = navigator as Navigator & {
+      setAppBadge?: (count?: number) => Promise<void>;
+      clearAppBadge?: () => Promise<void>;
+    };
+    if (safeTotal > 0 && typeof nav.setAppBadge === 'function') {
+      nav.setAppBadge(safeTotal).catch(() => {});
+    } else if (safeTotal === 0 && typeof nav.clearAppBadge === 'function') {
+      nav.clearAppBadge().catch(() => {});
+    }
+  } catch {
+    // Ignorar si no está soportado
+  }
+}
+
+/**
+ * Dispara una notificación nativa del sistema (Android barra superior + sonido + numerito en icono).
+ */
+function triggerSystemNotification(title: string, body: string, isCall: boolean, totalBadge: number) {
+  const safeTotal = Math.max(1, totalBadge);
+  try {
+    if (window.KovioNative && typeof window.KovioNative.showNotification === 'function') {
+      window.KovioNative.showNotification(title, body, isCall, safeTotal);
+      return;
+    }
+  } catch {
+    // Continuar con Web Notification en escritorio
+  }
+  try {
+    if ('Notification' in window) {
+      if (Notification.permission === 'granted' && document.visibilityState !== 'visible') {
+        new Notification(title, { body, icon: '/favicon.ico' });
+      } else if (Notification.permission === 'default') {
+        Notification.requestPermission().catch(() => {});
+      }
+    }
+  } catch {
+    // Ignorar
+  }
+}
 
 function playSynthMsnNudge() {
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -88,6 +150,10 @@ export default function App() {
   const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({});
   const [inputText, setInputText] = useState('');
 
+  // Conteo de mensajes sin leer por contacto/sala y llamadas perdidas sin revisar
+  const [unreadByChat, setUnreadByChat] = useState<Record<string, number>>({});
+  const [unseenMissedCalls, setUnseenMissedCalls] = useState<number>(0);
+
   const [storyPrivacy, setStoryPrivacy] = useState<StoryPrivacySettings>({
     mode: 'contacts',
     excludedEmails: [],
@@ -124,19 +190,46 @@ export default function App() {
   const peerKeysRef = useRef<Record<string, string>>({});
   const usersRef = useRef<UserSession[]>([]);
   const incomingCallRef = useRef<{ fromId: string; senderName: string; offer: RTCSessionDescriptionInit; withVideo: boolean } | null>(null);
+  const activeTargetIdRef = useRef<string | undefined>(undefined);
+  const totalBadgeRef = useRef<number>(0);
 
   useEffect(() => {
     incomingCallRef.current = incomingCall;
   }, [incomingCall]);
 
   useEffect(() => {
+    activeTargetIdRef.current = selectedGroup ? selectedGroup.id : selectedContact?.id;
+  }, [selectedGroup, selectedContact]);
+
+  // Suma total: mensajes sin leer + llamadas perdidas sin ver (ej. 6 + 5 = 11)
+  const totalUnreadMessages = useMemo(
+    () => Object.values(unreadByChat).reduce((acc, n) => acc + n, 0),
+    [unreadByChat]
+  );
+
+  const totalBadgeCount = totalUnreadMessages + unseenMissedCalls + (incomingCall ? 1 : 0);
+
+  useEffect(() => {
+    totalBadgeRef.current = totalBadgeCount;
+    syncAppIconBadge(totalBadgeCount);
+  }, [totalBadgeCount]);
+
+  useEffect(() => {
     if (!currentUser?.email) {
       setCallHistory([]);
+      setUnreadByChat({});
+      setUnseenMissedCalls(0);
       return;
     }
     try {
       const savedCalls = localStorage.getItem(`kovio_call_history_${currentUser.email}`);
       setCallHistory(savedCalls ? JSON.parse(savedCalls) : []);
+
+      const savedUnread = localStorage.getItem(`kovio_unread_chats_${currentUser.email}`);
+      setUnreadByChat(savedUnread ? JSON.parse(savedUnread) : {});
+
+      const savedMissed = Number(localStorage.getItem(`kovio_unseen_missed_${currentUser.email}`) || '0');
+      setUnseenMissedCalls(Number.isFinite(savedMissed) ? savedMissed : 0);
 
       const savedPrivacy = localStorage.getItem(`kovio_story_privacy_${currentUser.email}`);
       if (savedPrivacy) {
@@ -148,6 +241,30 @@ export default function App() {
       setCallHistory([]);
     }
   }, [currentUser?.email, socket]);
+
+  const incrementUnreadChat = (chatKey: string) => {
+    if (!chatKey) return;
+    setUnreadByChat((prev) => {
+      const updated = { ...prev, [chatKey]: (prev[chatKey] || 0) + 1 };
+      if (currentUser?.email) {
+        localStorage.setItem(`kovio_unread_chats_${currentUser.email}`, JSON.stringify(updated));
+      }
+      return updated;
+    });
+  };
+
+  const clearUnreadChat = (chatKey: string) => {
+    if (!chatKey) return;
+    setUnreadByChat((prev) => {
+      if (!prev[chatKey]) return prev;
+      const updated = { ...prev };
+      delete updated[chatKey];
+      if (currentUser?.email) {
+        localStorage.setItem(`kovio_unread_chats_${currentUser.email}`, JSON.stringify(updated));
+      }
+      return updated;
+    });
+  };
 
   const appendCallLog = (entry: Omit<CallLogEntry, 'id' | 'timestamp'>) => {
     const ownerEmail = currentUser?.email || (() => {
@@ -167,6 +284,16 @@ export default function App() {
       id: `call_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       timestamp: `Hoy, ${timeStr} · ${dateStr}`
     };
+
+    if (entry.direction === 'missed') {
+      setUnseenMissedCalls((prev) => {
+        const nextVal = prev + 1;
+        if (ownerEmail) {
+          localStorage.setItem(`kovio_unseen_missed_${ownerEmail}`, String(nextVal));
+        }
+        return nextVal;
+      });
+    }
 
     setCallHistory((prev) => {
       const updated = [newItem, ...prev].slice(0, 60);
@@ -458,9 +585,30 @@ export default function App() {
       const privKey = e2eeKeysRef.current?.privateKey || null;
       const plainText = msg.text ? await decryptMessageE2EE(msg.text, privKey, peerPub) : msg.text;
       setMessages((p) => ({ ...p, [msg.fromId]: [...(p[msg.fromId] || []), { ...msg, text: plainText }] }));
+
+      const senderObj = usersRef.current.find((u) => u.id === msg.fromId);
+      const chatKey = senderObj?.email || msg.fromId;
+      const isViewingThisChat =
+        document.visibilityState === 'visible' && activeTargetIdRef.current === msg.fromId;
+
+      if (!isViewingThisChat) {
+        incrementUnreadChat(chatKey);
+        const previewBody =
+          msg.mediaType === 'audio'
+            ? '🎤 Nota de voz'
+            : msg.mediaType === 'image'
+            ? '📷 Foto'
+            : msg.mediaType === 'video'
+            ? '🎥 Vídeo'
+            : msg.mediaType === 'drawing'
+            ? '🎨 Dibujo a mano'
+            : msg.mediaType === 'file'
+            ? `📎 ${msg.fileName || 'Archivo adjunto'}`
+            : plainText || 'Nuevo mensaje';
+        triggerSystemNotification(msg.senderName, previewBody, false, totalBadgeRef.current + 1);
+      }
     });
 
-    // Actualiza un mensaje recibido cuando el contacto lo edita dentro de los primeros 5 minutos
     newSocket.on('chat:message_edited', async (d: { fromId: string; fromEmail?: string; clientMsgId: string; newText: string }) => {
       const targetContact = d.fromEmail
         ? usersRef.current.find((u) => u.email === d.fromEmail)
@@ -485,7 +633,6 @@ export default function App() {
       });
     });
 
-    // Marca como eliminado un mensaje cuando el contacto pulsa "Eliminar para todos"
     newSocket.on('chat:message_deleted', (d: { fromId: string; fromEmail?: string; clientMsgId: string }) => {
       const targetContact = d.fromEmail
         ? usersRef.current.find((u) => u.email === d.fromEmail)
@@ -569,6 +716,15 @@ export default function App() {
         ...p,
         [d.fromId]: [...(p[d.fromId] || []), { fromId: d.fromId, senderName: d.senderName, text: `⚡ ¡${d.senderName} acaba de enviar un zumbido!`, timestamp: '', isSystem: true }]
       }));
+
+      const senderObj = usersRef.current.find((u) => u.id === d.fromId);
+      const chatKey = senderObj?.email || d.fromId;
+      const isViewingThisChat =
+        document.visibilityState === 'visible' && activeTargetIdRef.current === d.fromId;
+      if (!isViewingThisChat) {
+        incrementUnreadChat(chatKey);
+        triggerSystemNotification(d.senderName, '⚡ ¡Te acaba de enviar un zumbido!', false, totalBadgeRef.current + 1);
+      }
     });
 
     newSocket.on('chat:wink', (d: { fromId: string; senderName: string; winkEmoji: string; winkName: string }) => {
@@ -602,6 +758,12 @@ export default function App() {
       if (isContactBlocked(d.fromId)) return;
       playMsnSound('call');
       setIncomingCall(d);
+      triggerSystemNotification(
+        d.senderName,
+        d.withVideo ? '📹 Videollamada entrante en Kovio+...' : '📞 Llamada de voz entrante en Kovio+...',
+        true,
+        totalBadgeRef.current + 1
+      );
       setUsers((currUsers) => {
         const caller = currUsers.find((u) => u.id === d.fromId);
         if (caller) handleSelectContact(caller, newSocket);
@@ -620,6 +782,12 @@ export default function App() {
           direction: 'missed',
           withVideo: pending.withVideo
         });
+        triggerSystemNotification(
+          callerInfo?.username || pending.senderName,
+          pending.withVideo ? '📹 Videollamada perdida' : '📞 Llamada perdida',
+          false,
+          totalBadgeRef.current + 1
+        );
         setIncomingCall(null);
       }
     });
@@ -634,6 +802,12 @@ export default function App() {
     newSocket.on('group:message', (msg: ChatMessage & { roomId: string }) => {
       playMsnSound('message');
       setMessages((p) => ({ ...p, [msg.roomId]: [...(p[msg.roomId] || []), msg] }));
+      const isViewingRoom =
+        document.visibilityState === 'visible' && activeTargetIdRef.current === msg.roomId;
+      if (!isViewingRoom) {
+        incrementUnreadChat(msg.roomId);
+        triggerSystemNotification(msg.senderName, msg.text || 'Nuevo mensaje en sala grupal', false, totalBadgeRef.current + 1);
+      }
     });
 
     return () => {
@@ -644,8 +818,12 @@ export default function App() {
 
   const handleSelectContact = (contact: UserSession | null, activeSock: Socket | null = socket) => {
     setSelectedContact(contact);
-    if (contact && activeSock) {
-      activeSock.emit('chat:history', { contactId: contact.id, contactEmail: contact.email });
+    if (contact) {
+      clearUnreadChat(contact.email);
+      clearUnreadChat(contact.id);
+      if (activeSock) {
+        activeSock.emit('chat:history', { contactId: contact.id, contactEmail: contact.email });
+      }
     }
   };
 
@@ -782,9 +960,6 @@ export default function App() {
     setMessages((p) => ({ ...p, [targetId]: [...(p[targetId] || []), myMsg] }));
   };
 
-  /**
-   * Edita un mensaje propio dentro de los primeros 5 minutos y lo cifra E2EE para el contacto.
-   */
   const handleEditMessage = async (chatId: string, clientMsgId: string, newPlainText: string, sentAtMs?: number) => {
     const formatted = parseMsnEmoticons(newPlainText.trim());
     if (!formatted) return;
@@ -813,9 +988,6 @@ export default function App() {
     }
   };
 
-  /**
-   * Elimina un mensaje solo para mí ('me') o para todos ('everyone').
-   */
   const handleDeleteMessage = (chatId: string, msgIndex: number, clientMsgId: string | undefined, scope: 'me' | 'everyone') => {
     if (scope === 'me') {
       setMessages((prev) => ({
@@ -1293,6 +1465,14 @@ export default function App() {
         socket={socket}
         currentUser={currentUser}
         otherUsers={visibleUsers}
+        unreadByChat={unreadByChat}
+        unseenMissedCallsCount={unseenMissedCalls}
+        onClearUnseenMissedCalls={() => {
+          setUnseenMissedCalls(0);
+          if (currentUser?.email) {
+            localStorage.setItem(`kovio_unseen_missed_${currentUser.email}`, '0');
+          }
+        }}
         stories={stories}
         storyPrivacy={storyPrivacy}
         onUpdateStoryPrivacy={(nextRule) => {
@@ -1310,13 +1490,17 @@ export default function App() {
         setSelectedContact={(c) => handleSelectContact(c)}
         groups={groups}
         selectedGroup={selectedGroup}
-        setSelectedGroup={setSelectedGroup}
+        setSelectedGroup={(g) => {
+          setSelectedGroup(g);
+          if (g) clearUnreadChat(g.id);
+        }}
         onCreateGroup={(roomName, memberIds) => {
           const roomId = `room_${Date.now()}`;
           socket?.emit('group:create', { roomId, roomName, memberIds });
         }}
         onDeleteGroup={(roomId) => {
           setGroups((prev) => prev.filter((g) => g.id !== roomId));
+          clearUnreadChat(roomId);
           if (selectedGroup?.id === roomId) setSelectedGroup(null);
           socket?.emit('group:leave', { roomId });
         }}
@@ -1350,8 +1534,10 @@ export default function App() {
         callHistory={callHistory}
         onClearCallHistory={() => {
           setCallHistory([]);
+          setUnseenMissedCalls(0);
           if (currentUser?.email) {
             localStorage.removeItem(`kovio_call_history_${currentUser.email}`);
+            localStorage.setItem(`kovio_unseen_missed_${currentUser.email}`, '0');
           }
         }}
         onCallFromHistory={(entry) => {

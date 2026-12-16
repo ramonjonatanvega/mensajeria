@@ -111,11 +111,6 @@ export const STATUS_LABELS = {
   offline: 'Sin conexión'
 };
 
-/**
- * Formatea el estado de presencia estilo WhatsApp para la cabecera del chat:
- * - "En línea" (o "Ocupado" / "Ausente") si está conectado.
- * - "últ. vez hoy a las XX:XX" o "últ. vez ayer a las XX:XX" si está desconectado.
- */
 function formatPresenceHeader(contact: UserSession): { label: string; isOnline: boolean } {
   if (contact.status !== 'offline') {
     return {
@@ -153,6 +148,9 @@ interface ChatPanelProps {
   socket: Socket | null;
   currentUser: Omit<UserSession, 'id'>;
   otherUsers: UserSession[];
+  unreadByChat?: Record<string, number>;
+  unseenMissedCallsCount?: number;
+  onClearUnseenMissedCalls?: () => void;
   stories: MsnStory[];
   storyPrivacy: StoryPrivacySettings;
   onUpdateStoryPrivacy: (rule: StoryPrivacySettings) => void;
@@ -320,7 +318,9 @@ function KovioBotAvatar({ name, className }: { name: string; className: string }
 
 export function ChatPanel(props: ChatPanelProps) {
   const {
-    socket, currentUser, otherUsers, stories, storyPrivacy, onUpdateStoryPrivacy, onCreateStory, onDeleteStory,
+    socket, currentUser, otherUsers,
+    unreadByChat = {}, unseenMissedCallsCount = 0, onClearUnseenMissedCalls,
+    stories, storyPrivacy, onUpdateStoryPrivacy, onCreateStory, onDeleteStory,
     channels, onCreateChannel, onFollowChannel, onPostChannel,
     selectedContact, setSelectedContact, groups, selectedGroup, setSelectedGroup,
     onCreateGroup, onDeleteGroup, messages, inputText, setInputText,
@@ -331,20 +331,15 @@ export function ChatPanel(props: ChatPanelProps) {
     onEndCall, onTyping, typingUser, isNudging, activeWink, toastUser
   } = props;
 
-  // Pestaña activa: Chats | Novedades | Llamadas
   const [sidebarTab, setSidebarTab] = useState<'chats' | 'updates' | 'calls'>('chats');
-  const [seenMissedCount, setSeenMissedCount] = useState(0);
 
-  // Control remoto para abrir creador o visor de estados desde "Novedades"
   const [externalCreatorMode, setExternalCreatorMode] = useState<'text' | 'image' | null>(null);
   const [externalViewEmail, setExternalViewEmail] = useState<string | null>(null);
 
-  // Modal de Privacidad de estados (candado 🔒)
   const [showStoryPrivacyModal, setShowStoryPrivacyModal] = useState(false);
   const [editingPrivacyList, setEditingPrivacyList] = useState<'except' | 'only' | 'close_friends' | null>(null);
   const [privacySearch, setPrivacySearch] = useState('');
 
-  // Estados de Canales reales
   const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
   const [showCreateChannelModal, setShowCreateChannelModal] = useState(false);
   const [newChannelName, setNewChannelName] = useState('');
@@ -352,7 +347,6 @@ export function ChatPanel(props: ChatPanelProps) {
   const [channelPostText, setChannelPostText] = useState('');
   const channelPhotoInputRef = useRef<HTMLInputElement>(null);
 
-  // Menú contextual de mensajes (Editar <= 5 min, Eliminar para mí / Eliminar para todos)
   const [openMsgMenuIdx, setOpenMsgMenuIdx] = useState<number | null>(null);
   const [editingMessage, setEditingMessage] = useState<{
     clientMsgId: string;
@@ -377,17 +371,16 @@ export function ChatPanel(props: ChatPanelProps) {
   const avatarInputRef = useRef<HTMLInputElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  const totalMissedCalls = useMemo(
-    () => callHistory.filter((c) => c.direction === 'missed').length,
-    [callHistory]
+  const totalUnreadChats = useMemo(
+    () => Object.values(unreadByChat).reduce((acc, n) => acc + n, 0),
+    [unreadByChat]
   );
-  const unseenMissedCalls = sidebarTab === 'calls' ? 0 : Math.max(0, totalMissedCalls - seenMissedCount);
 
   useEffect(() => {
     if (sidebarTab === 'calls') {
-      setSeenMissedCount(totalMissedCalls);
+      onClearUnseenMissedCalls?.();
     }
-  }, [sidebarTab, totalMissedCalls]);
+  }, [sidebarTab, onClearUnseenMissedCalls]);
 
   const [phoneBookNumbers, setPhoneBookNumbers] = useState<string[]>([]);
   const [savedContacts, setSavedContacts] = useState<string[]>(() => {
@@ -533,7 +526,6 @@ export function ChatPanel(props: ChatPanelProps) {
   }, [stories, currentUser.email]);
   return (
     <div className={`w-full h-full min-h-0 flex-1 flex flex-col md:flex-row p-1 md:p-3 gap-2 md:gap-3 max-w-6xl mx-auto overflow-hidden ${isNudging ? 'animate-nudge' : ''}`}>
-      {/* Reglas CSS locales para eliminar el recuadro gris nativo del reproductor <audio> en Chrome/Edge/Safari */}
       <style>{`
         .kovio-audio-player::-webkit-media-controls-enclosure {
           background-color: transparent !important;
@@ -667,7 +659,7 @@ export function ChatPanel(props: ChatPanelProps) {
           </div>
         </div>
 
-        {/* Creador y Visor de estados con botón Eliminar (⋮) integrado */}
+        {/* Creador y Visor de estados */}
         <MsnStoriesBar
           hideStrip={true}
           currentUser={currentUser}
@@ -695,6 +687,11 @@ export function ChatPanel(props: ChatPanelProps) {
           >
             <MessageSquare className="w-3.5 h-3.5 text-[#0ea5e9] shrink-0" />
             <span>Chats</span>
+            {totalUnreadChats > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-[#22c55e] text-white text-[9px] font-black shadow-xs">
+                {totalUnreadChats}
+              </span>
+            )}
           </button>
 
           <button
@@ -724,9 +721,9 @@ export function ChatPanel(props: ChatPanelProps) {
           >
             <Phone className="w-3.5 h-3.5 text-[#22c55e] shrink-0" />
             <span>Llamadas</span>
-            {unseenMissedCalls > 0 && (
+            {unseenMissedCallsCount > 0 && (
               <span className="px-1.5 py-0.2 rounded-full bg-red-500 text-white text-[9px] font-black shadow-xs animate-pulse">
-                {unseenMissedCalls}
+                {unseenMissedCallsCount}
               </span>
             )}
           </button>
@@ -755,9 +752,7 @@ export function ChatPanel(props: ChatPanelProps) {
           )}
         </div>
 
-        {/* ===================================================================== */}
-        {/* PESTAÑA 2: NOVEDADES (ESTADOS CON ARO SEGMENTADO + PRIVACIDAD + CANALES) */}
-        {/* ===================================================================== */}
+        {/* PESTAÑA 2: NOVEDADES */}
         {sidebarTab === 'updates' ? (
           <div className="p-3 flex-1 min-h-0 overflow-y-auto space-y-3 bg-gradient-to-b from-[#f4fbff] via-white to-[#f0fdf4] relative">
             <div className="flex items-center justify-between">
@@ -776,7 +771,6 @@ export function ChatPanel(props: ChatPanelProps) {
               </button>
             </div>
 
-            {/* Bloque Estados con Aro Segmentado estilo WhatsApp */}
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-extrabold text-sky-900">Estados</span>
@@ -858,7 +852,6 @@ export function ChatPanel(props: ChatPanelProps) {
                 </div>
               </div>
 
-              {/* Lista vertical "Recientes" con Aro Segmentado según la cantidad de estados */}
               <div className="pt-1">
                 <p className="text-[11px] font-bold text-slate-400 uppercase tracking-wider px-1 mb-1.5">
                   Recientes ({recentContactStories.length})
@@ -903,7 +896,6 @@ export function ChatPanel(props: ChatPanelProps) {
               </div>
             </div>
 
-            {/* Sección Canales 100% reales y funcionales */}
             <div className="pt-2 border-t border-sky-100 space-y-2">
               <div className="flex items-center justify-between px-0.5">
                 <span className="text-xs font-extrabold text-sky-950 flex items-center gap-1">
@@ -978,9 +970,7 @@ export function ChatPanel(props: ChatPanelProps) {
             </div>
           </div>
         ) : sidebarTab === 'calls' ? (
-          /* ===================================================================== */
-          /* PESTAÑA 3: HISTORIAL DE LLAMADAS                                      */
-          /* ===================================================================== */
+          /* PESTAÑA 3: HISTORIAL DE LLAMADAS */
           <div className="p-2.5 flex-1 min-h-0 overflow-y-auto space-y-2 bg-gradient-to-b from-[#f8fcff] to-white">
             <div className="flex items-center justify-between px-1">
               <span className="text-xs font-extrabold text-sky-950 tracking-tight">
@@ -1077,9 +1067,7 @@ export function ChatPanel(props: ChatPanelProps) {
             )}
           </div>
         ) : (
-          /* ===================================================================== */
-          /* PESTAÑA 1: CHATS (SALAS GRUPALES + MIS CONTACTOS)                     */
-          /* ===================================================================== */
+          /* PESTAÑA 1: CHATS */
           <div className="p-2.5 flex-1 min-h-0 overflow-y-auto space-y-2">
             {groups.length > 0 && (
               <div>
@@ -1087,34 +1075,42 @@ export function ChatPanel(props: ChatPanelProps) {
                   {openFolders.groups ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
                   <span>Salas Grupales ({groups.length})</span>
                 </button>
-                {openFolders.groups && groups.map((g) => (
-                  <div
-                    key={g.id}
-                    onClick={() => { setSelectedChannelId(null); setSelectedContact(null); setSelectedGroup(g); }}
-                    className={`group w-full flex items-center gap-2 p-2 rounded-lg text-left mb-1 cursor-pointer transition ${selectedGroup?.id === g.id ? 'bg-sky-100 border border-sky-300' : 'hover:bg-sky-50'}`}
-                  >
-                    <div className="p-1.5 rounded-lg bg-gradient-to-br from-sky-500 to-emerald-500 text-white shadow-xs">
-                      <MessageSquare className="w-4 h-4" />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="text-xs font-bold text-sky-950 truncate">{g.name}</div>
-                      <div className="text-[11px] text-gray-500 truncate">{g.members.join(', ')}</div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (window.confirm(`¿Eliminar o salir de la sala "${g.name}"?`)) {
-                          onDeleteGroup(g.id);
-                        }
-                      }}
-                      title="Eliminar sala grupal"
-                      className="opacity-0 group-hover:opacity-100 p-1 rounded-full hover:bg-red-100 text-slate-400 hover:text-red-600 transition cursor-pointer"
+                {openFolders.groups && groups.map((g) => {
+                  const roomUnread = unreadByChat[g.id] || 0;
+                  return (
+                    <div
+                      key={g.id}
+                      onClick={() => { setSelectedChannelId(null); setSelectedContact(null); setSelectedGroup(g); }}
+                      className={`group w-full flex items-center gap-2 p-2 rounded-lg text-left mb-1 cursor-pointer transition ${selectedGroup?.id === g.id ? 'bg-sky-100 border border-sky-300' : 'hover:bg-sky-50'}`}
                     >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
+                      <div className="p-1.5 rounded-lg bg-gradient-to-br from-sky-500 to-emerald-500 text-white shadow-xs">
+                        <MessageSquare className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-bold text-sky-950 truncate">{g.name}</div>
+                        <div className="text-[11px] text-gray-500 truncate">{g.members.join(', ')}</div>
+                      </div>
+                      {roomUnread > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-gradient-to-r from-[#0ea5e9] to-[#22c55e] text-white text-[10px] font-black shadow-xs shrink-0">
+                          {roomUnread}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (window.confirm(`¿Eliminar o salir de la sala "${g.name}"?`)) {
+                            onDeleteGroup(g.id);
+                          }
+                        }}
+                        title="Eliminar sala grupal"
+                        className="opacity-0 group-hover:opacity-100 p-1 rounded-full hover:bg-red-100 text-slate-400 hover:text-red-600 transition cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
 
@@ -1142,6 +1138,7 @@ export function ChatPanel(props: ChatPanelProps) {
                 ) : (
                   filteredUsers.map((c) => {
                     const isBlocked = blockedUsers.includes(c.email);
+                    const unreadCount = unreadByChat[c.email] || unreadByChat[c.id] || 0;
                     return (
                       <button
                         key={c.id}
@@ -1169,6 +1166,11 @@ export function ChatPanel(props: ChatPanelProps) {
                             </div>
                           )}
                         </div>
+                        {unreadCount > 0 && (
+                          <span className="px-2 py-0.5 rounded-full bg-gradient-to-r from-[#0ea5e9] to-[#22c55e] text-white text-[10px] font-black shadow-xs shrink-0">
+                            {unreadCount}
+                          </span>
+                        )}
                       </button>
                     );
                   })
@@ -1189,9 +1191,6 @@ export function ChatPanel(props: ChatPanelProps) {
         )}
 
         {selectedChannel ? (
-          /* ===================================================================== */
-          /* VISTA DE CANAL ABIERTO (100% REAL Y FUNCIONAL ESTILO WHATSAPP)        */
-          /* ===================================================================== */
           <>
             <div className="p-2.5 bg-gradient-to-r from-[#e0f2fe] via-[#f0f9ff] to-[#dcfce7] border-b border-sky-200 flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
@@ -1319,7 +1318,6 @@ export function ChatPanel(props: ChatPanelProps) {
           </>
         ) : activeTargetId ? (
           <>
-            {/* Cabecera del chat activo con indicador "En línea" o "últ. vez hoy a las..." */}
             <div className="p-2 md:p-2.5 bg-gradient-to-b from-sky-100 to-sky-50 border-b border-sky-200 flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
                 <button
@@ -1475,7 +1473,6 @@ export function ChatPanel(props: ChatPanelProps) {
               />
             )}
 
-            {/* Historial de mensajes con menú ⋮ (Editar <= 5 min, Eliminar para mí / Eliminar para todos) */}
             <div
               onClick={() => openMsgMenuIdx !== null && setOpenMsgMenuIdx(null)}
               className="flex-1 min-h-0 flex overflow-hidden bg-white"
@@ -1532,7 +1529,6 @@ export function ChatPanel(props: ChatPanelProps) {
                               </span>
                             )}
 
-                            {/* Botón ⋮ de opciones del mensaje (Editar <= 5 min / Eliminar) */}
                             <button
                               type="button"
                               onClick={(e) => {
@@ -1546,7 +1542,6 @@ export function ChatPanel(props: ChatPanelProps) {
                             </button>
                           </div>
 
-                          {/* Menú desplegable de acciones sobre el mensaje */}
                           {openMsgMenuIdx === i && (
                             <div
                               onClick={(e) => e.stopPropagation()}
@@ -1689,7 +1684,7 @@ export function ChatPanel(props: ChatPanelProps) {
                   />
                 )}
 
-                <div className="shrink-0 overflow-x-auto border-t border-sky-100 bg-sky-50/60">
+                <div className="shrink-0 relative z-30 border-t border-sky-100 bg-sky-50/60">
                   <MsnToolbar
                     onSendNudge={onSendNudge}
                     onSelectEmoticon={(emoji) => {
@@ -1706,7 +1701,6 @@ export function ChatPanel(props: ChatPanelProps) {
                   />
                 </div>
 
-                {/* Banner activo cuando estás editando un mensaje (< 5 min) */}
                 {editingMessage && (
                   <div className="px-3 py-1.5 bg-sky-100/90 border-t border-sky-200 flex items-center justify-between text-xs shrink-0">
                     <div className="min-w-0 flex items-center gap-1.5 text-[#0369a1]">
