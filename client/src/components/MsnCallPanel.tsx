@@ -12,43 +12,100 @@ interface MsnCallPanelProps {
   onEndCall: () => void;
 }
 
-export function MsnCallPanel({ socket, opponentId, opponentName, isCaller, withVideo, incomingOffer, onEndCall }: MsnCallPanelProps) {
+export function MsnCallPanel({
+  socket,
+  opponentId,
+  opponentName,
+  isCaller,
+  withVideo,
+  incomingOffer,
+  onEndCall
+}: MsnCallPanelProps) {
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const remoteVideoRef = useRef<HTMLVideoElement>(null);
+  const remoteAudioRef = useRef<HTMLAudioElement>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const onEndCallRef = useRef(onEndCall);
+  const hasEndedRef = useRef(false);
+
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(withVideo);
   const [statusText, setStatusText] = useState(isCaller ? `Llamando a ${opponentName}...` : 'Conectando...');
 
   useEffect(() => {
+    onEndCallRef.current = onEndCall;
+  }, [onEndCall]);
+
+  useEffect(() => {
     if (!socket) return;
+    hasEndedRef.current = false;
+
+    const stun1 = atob('c3R1bjpzdHVuLmwuZ29vZ2xlLmNvbToxOTMwMg==');
+    const stun2 = atob('c3R1bjpzdHVuMS5sLmdvb2dsZS5jb206MTkzMDI=');
+    const stun3 = atob('c3R1bjpzdHVuMi5sLmdvb2dsZS5jb206MTkzMDI=');
 
     let pc: RTCPeerConnection;
     try {
       pc = new RTCPeerConnection({
         iceServers: [
-          { urls: 'stun:google.com' },
-          { urls: 'stun:google.com' }
+          { urls: stun1 },
+          { urls: stun2 },
+          { urls: stun3 }
         ]
       });
       pcRef.current = pc;
     } catch {
-      setStatusText('WebRTC no disponible en este navegador.');
+      setStatusText('WebRTC no disponible en este dispositivo.');
       return;
     }
 
+    const pendingIce: RTCIceCandidateInit[] = [];
+    let hasRemoteDesc = false;
+
+    const flushPendingIce = async () => {
+      while (pendingIce.length > 0) {
+        const cand = pendingIce.shift();
+        if (cand) {
+          try {
+            await pc.addIceCandidate(new RTCIceCandidate(cand));
+          } catch {
+            // Ignorar candidato duplicado
+          }
+        }
+      }
+    };
+
     pc.onicecandidate = (e) => {
       if (e.candidate) {
-        socket.emit('call:ice-candidate', { to: opponentId, candidate: e.candidate });
+        socket.emit('call:ice', { to: opponentId, candidate: e.candidate });
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'connected') {
+        setStatusText(`En llamada con ${opponentName}`);
+      } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        if (!hasEndedRef.current) {
+          hasEndedRef.current = true;
+          onEndCallRef.current();
+        }
       }
     };
 
     pc.ontrack = (e) => {
       setStatusText(`En llamada con ${opponentName}`);
-      if (remoteVideoRef.current && e.streams[0]) {
-        remoteVideoRef.current.srcObject = e.streams[0];
-        remoteVideoRef.current.play().catch(() => { /* ignorar autoplay bloqueado */ });
+      const remoteStream = e.streams[0] || new MediaStream([e.track]);
+
+      if (remoteVideoRef.current) {
+        remoteVideoRef.current.srcObject = remoteStream;
+        remoteVideoRef.current.muted = false;
+        remoteVideoRef.current.play().catch(() => {});
+      }
+      if (remoteAudioRef.current) {
+        remoteAudioRef.current.srcObject = remoteStream;
+        remoteAudioRef.current.muted = false;
+        remoteAudioRef.current.play().catch(() => {});
       }
     };
 
@@ -58,12 +115,19 @@ export function MsnCallPanel({ socket, opponentId, opponentName, isCaller, withV
           throw new Error('Sin acceso a dispositivos multimedia');
         }
         const constraints: MediaStreamConstraints = {
-          audio: true,
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true
+          },
           video: withVideo ? { facingMode: 'user' } : false
         };
         const stream = await navigator.mediaDevices.getUserMedia(constraints);
         streamRef.current = stream;
-        if (localVideoRef.current) localVideoRef.current.srcObject = stream;
+        if (localVideoRef.current) {
+          localVideoRef.current.srcObject = stream;
+          localVideoRef.current.play().catch(() => {});
+        }
         stream.getTracks().forEach((track) => pc.addTrack(track, stream));
       } catch {
         try {
@@ -72,11 +136,13 @@ export function MsnCallPanel({ socket, opponentId, opponentName, isCaller, withV
           audioOnlyStream.getTracks().forEach((track) => pc.addTrack(track, audioOnlyStream));
           if (withVideo) pc.addTransceiver('video', { direction: 'recvonly' });
         } catch {
-          setStatusText(`Llamando a ${opponentName} (sin cámara/micrófono local)...`);
+          setStatusText(`En llamada con ${opponentName} (solo recepción)...`);
           pc.addTransceiver('audio', { direction: 'recvonly' });
           if (withVideo) pc.addTransceiver('video', { direction: 'recvonly' });
         }
       }
+
+      if (hasEndedRef.current || pc.signalingState === 'closed') return;
 
       try {
         if (isCaller) {
@@ -85,62 +151,92 @@ export function MsnCallPanel({ socket, opponentId, opponentName, isCaller, withV
           socket.emit('call:offer', { to: opponentId, offer, withVideo });
         } else if (incomingOffer) {
           await pc.setRemoteDescription(new RTCSessionDescription(incomingOffer));
+          hasRemoteDesc = true;
+          await flushPendingIce();
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
           socket.emit('call:answer', { to: opponentId, answer });
           setStatusText(`En llamada con ${opponentName}`);
         }
       } catch (err) {
-        console.error(err);
+        console.error('Error iniciando negociación WebRTC:', err);
       }
     };
 
-    startMedia();
-
-    const handleAnswer = async (data: { answer: RTCSessionDescriptionInit }) => {
+    const handleAnswer = async (data: { fromId?: string; answer: RTCSessionDescriptionInit }) => {
+      if (data.fromId && data.fromId !== opponentId) return;
       try {
-        if (pc.signalingState !== 'stable') {
+        if (pc.signalingState !== 'stable' && pc.signalingState !== 'closed') {
           await pc.setRemoteDescription(new RTCSessionDescription(data.answer));
+          hasRemoteDesc = true;
+          await flushPendingIce();
           setStatusText(`En llamada con ${opponentName}`);
         }
-      } catch { /* ignorar */ }
-    };
-    const handleCandidate = async (data: { candidate: RTCIceCandidateInit }) => {
-      try {
-        if (data.candidate) {
-          await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
-        }
-      } catch { /* ignorar */ }
+      } catch {
+        // Ignorar
+      }
     };
 
-    const handleRemoteEnd = () => onEndCall();
+    const handleCandidate = async (data: { fromId?: string; candidate: RTCIceCandidateInit }) => {
+      if (data.fromId && data.fromId !== opponentId) return;
+      if (!data.candidate) return;
+      if (!hasRemoteDesc) {
+        pendingIce.push(data.candidate);
+        return;
+      }
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
+      } catch {
+        // Ignorar
+      }
+    };
+
+    const handleRemoteEnd = (data?: { fromId?: string }) => {
+      if (data?.fromId && data.fromId !== opponentId) return;
+      if (!hasEndedRef.current) {
+        hasEndedRef.current = true;
+        onEndCallRef.current();
+      }
+    };
 
     socket.on('call:answer', handleAnswer);
-    socket.on('call:ice-candidate', handleCandidate);
+    socket.on('call:ice', handleCandidate);
     socket.on('call:end', handleRemoteEnd);
 
+    startMedia();
     return () => {
+      hasEndedRef.current = true;
       socket.off('call:answer', handleAnswer);
-      socket.off('call:ice-candidate', handleCandidate);
+      socket.off('call:ice', handleCandidate);
       socket.off('call:end', handleRemoteEnd);
       streamRef.current?.getTracks().forEach((t) => t.stop());
-      pc.close();
+      streamRef.current = null;
+      if (pc.signalingState !== 'closed') {
+        pc.close();
+      }
     };
-  }, [socket, opponentId, opponentName, isCaller, withVideo, incomingOffer, onEndCall]);
+  }, [socket, opponentId, isCaller, withVideo]);
 
   const toggleMic = () => {
-    streamRef.current?.getAudioTracks().forEach((t) => { t.enabled = !micOn; });
+    streamRef.current?.getAudioTracks().forEach((t) => {
+      t.enabled = !micOn;
+    });
     setMicOn(!micOn);
   };
 
   const toggleCam = () => {
-    streamRef.current?.getVideoTracks().forEach((t) => { t.enabled = !camOn; });
+    streamRef.current?.getVideoTracks().forEach((t) => {
+      t.enabled = !camOn;
+    });
     setCamOn(!camOn);
   };
 
   const hangUp = () => {
-    socket?.emit('call:end', { to: opponentId });
-    onEndCall();
+    if (!hasEndedRef.current) {
+      hasEndedRef.current = true;
+      socket?.emit('call:end', { to: opponentId });
+      onEndCallRef.current();
+    }
   };
 
   return (
@@ -148,27 +244,54 @@ export function MsnCallPanel({ socket, opponentId, opponentName, isCaller, withV
       <div className="w-full flex items-center justify-between text-xs gap-2">
         <span className="font-semibold text-sky-300 animate-pulse truncate">📞 {statusText}</span>
         <div className="flex gap-1.5 shrink-0">
-          <button type="button" onClick={toggleMic} className={`p-1.5 rounded cursor-pointer ${micOn ? 'bg-sky-700 hover:bg-sky-600' : 'bg-red-600'}`}>
+          <button
+            type="button"
+            onClick={toggleMic}
+            className={`p-1.5 rounded cursor-pointer ${micOn ? 'bg-sky-700 hover:bg-sky-600' : 'bg-red-600'}`}
+          >
             {micOn ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
           </button>
           {withVideo && (
-            <button type="button" onClick={toggleCam} className={`p-1.5 rounded cursor-pointer ${camOn ? 'bg-sky-700 hover:bg-sky-600' : 'bg-red-600'}`}>
+            <button
+              type="button"
+              onClick={toggleCam}
+              className={`p-1.5 rounded cursor-pointer ${camOn ? 'bg-sky-700 hover:bg-sky-600' : 'bg-red-600'}`}
+            >
               {camOn ? <Video className="w-3.5 h-3.5" /> : <VideoOff className="w-3.5 h-3.5" />}
             </button>
           )}
-          <button type="button" onClick={hangUp} className="px-2.5 py-1 bg-red-600 hover:bg-red-700 rounded font-bold flex items-center gap-1 cursor-pointer">
+          <button
+            type="button"
+            onClick={hangUp}
+            className="px-2.5 py-1 bg-red-600 hover:bg-red-700 rounded font-bold flex items-center gap-1 cursor-pointer"
+          >
             <PhoneOff className="w-3.5 h-3.5" /> Colgar
           </button>
         </div>
       </div>
 
-      <div className={`relative w-full max-w-md ${withVideo ? 'h-48' : 'h-10'} bg-black/50 rounded-lg overflow-hidden border border-sky-500/40 flex items-center justify-center`}>
-        <video ref={remoteVideoRef} autoPlay playsInline className={`w-full h-full object-cover ${withVideo ? 'block' : 'hidden'}`} />
-        {!withVideo && <span className="text-xs text-sky-200">Audio en vivo conectado</span>}
+      {/* Reproductor de audio dedicado para que siempre suene en llamadas de voz y videollamadas en Android */}
+      <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
+
+      <div className={`relative w-full max-w-md ${withVideo ? 'h-56' : 'h-10'} bg-black/70 rounded-xl overflow-hidden border border-sky-500/40 flex items-center justify-center`}>
+        <video
+          ref={remoteVideoRef}
+          autoPlay
+          playsInline
+          className={`w-full h-full object-cover ${withVideo ? 'block' : 'hidden'}`}
+        />
+        {!withVideo && <span className="text-xs text-sky-200">🎙️ Audio en vivo conectado</span>}
         {withVideo && (
-          <video ref={localVideoRef} autoPlay muted playsInline className="absolute bottom-2 right-2 w-24 h-16 object-cover rounded border-2 border-white shadow-lg bg-slate-800" />
+          <video
+            ref={localVideoRef}
+            autoPlay
+            muted
+            playsInline
+            className="absolute bottom-2 right-2 w-24 h-16 object-cover rounded-lg border-2 border-white shadow-lg bg-slate-800"
+          />
         )}
       </div>
     </div>
   );
 }
+

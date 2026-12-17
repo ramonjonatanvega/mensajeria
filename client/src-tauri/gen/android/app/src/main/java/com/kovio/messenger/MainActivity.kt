@@ -52,10 +52,10 @@ class MainActivity : TauriActivity() {
       ActivityCompat.requestPermissions(this, missingPermissions.toTypedArray(), 1001)
     }
 
-    createNotificationChannels()
+      createNotificationChannels()
     startKeepAliveService()
-    requestIgnoreBatteryOptimizationsIfNeeded()
   }
+
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)

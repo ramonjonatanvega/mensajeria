@@ -813,6 +813,13 @@ export default function App() {
         );
         setIncomingCall(null);
       }
+
+      setActiveCall((curr) => {
+        if (curr && (!d?.fromId || d.fromId === curr.opponentId)) {
+          return null;
+        }
+        return curr;
+      });
     });
 
     newSocket.on('group:joined', (group: GroupRoom) => {
