@@ -1,6 +1,7 @@
 package com.kovio.messenger
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -9,9 +10,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.RingtoneManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.ContactsContract
+import android.provider.Settings
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.core.app.ActivityCompat
@@ -50,12 +54,28 @@ class MainActivity : TauriActivity() {
 
     createNotificationChannels()
     startKeepAliveService()
+    requestIgnoreBatteryOptimizationsIfNeeded()
   }
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     webView.addJavascriptInterface(ContactsBridge(), "KovioContacts")
     webView.addJavascriptInterface(NativeNotificationsBridge(), "KovioNative")
+  }
+
+  private fun requestIgnoreBatteryOptimizationsIfNeeded() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      try {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+          val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+            data = Uri.parse("package:$packageName")
+          }
+          startActivity(intent)
+        }
+      } catch (_: Exception) {
+      }
+    }
   }
 
   private fun startKeepAliveService() {
@@ -106,10 +126,19 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private fun applyMiuiBadge(notification: Notification, count: Int) {
+    try {
+      val field = notification.javaClass.getDeclaredField("extraNotification")
+      val extraNotification = field.get(notification)
+      val method = extraNotification.javaClass.getDeclaredMethod("setMessageCount", Int::class.javaPrimitiveType)
+      method.invoke(extraNotification, count.coerceAtLeast(0))
+    } catch (_: Exception) {
+    }
+  }
+
   private fun applyLauncherBadgeCount(count: Int) {
     val safeCount = count.coerceAtLeast(0)
     try {
-      // Broadcast compatible con Samsung OneUI, Xiaomi MIUI/HyperOS, Huawei, Sony y launchers clásicos
       val badgeIntent = Intent("android.intent.action.BADGE_COUNT_UPDATE").apply {
         putExtra("badge_count", safeCount)
         putExtra("badge_count_package_name", packageName)
@@ -163,7 +192,7 @@ class MainActivity : TauriActivity() {
       val channelId = if (isCall) CALL_CHANNEL_ID else MSG_CHANNEL_ID
       val notifId = if (isCall) CALL_NOTIF_ID else BADGE_NOTIF_ID
 
-      val builder = NotificationCompat.Builder(this@MainActivity, channelId)
+      val notification = NotificationCompat.Builder(this@MainActivity, channelId)
         .setSmallIcon(R.mipmap.ic_launcher)
         .setContentTitle(title)
         .setContentText(body)
@@ -173,9 +202,12 @@ class MainActivity : TauriActivity() {
         .setCategory(if (isCall) NotificationCompat.CATEGORY_CALL else NotificationCompat.CATEGORY_MESSAGE)
         .setAutoCancel(true)
         .setContentIntent(pendingIntent)
+        .build()
+
+      applyMiuiBadge(notification, safeCount)
 
       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-      nm.notify(notifId, builder.build())
+      nm.notify(notifId, notification)
     }
   }
 

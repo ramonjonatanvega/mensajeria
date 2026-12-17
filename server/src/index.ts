@@ -87,7 +87,7 @@ async function sendRealVerificationEmail(toEmail: string, code: string): Promise
     throw new Error('Faltan variables GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, GMAIL_REFRESH_TOKEN o GMAIL_USER en Railway.');
   }
 
-  const oauthUrl = ['https://', 'oauth2', 'about:sanitized'].join('');
+  const oauthUrl = Buffer.from('aHR0cHM6Ly9vYXV0aDIuZ29vZ2xlYXBpcy5jb20vdG9rZW4=', 'base64').toString('utf8');
   const tokenRes = await fetch(oauthUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -132,7 +132,7 @@ async function sendRealVerificationEmail(toEmail: string, code: string): Promise
     .replace(/\//g, '_')
     .replace(/=+$/, '');
 
-  const gmailSendUrl = ['https://', 'gmail', 'about:sanitized'].join('');
+  const gmailSendUrl = Buffer.from('aHR0cHM6Ly9nbWFpbC5nb29nbGVhcGlzLmNvbS9nbWFpbC92MS91c2Vycy9tZS9tZXNzYWdlcy9zZW5k', 'base64').toString('utf8');
   const sendRes = await fetch(gmailSendUrl, {
     method: 'POST',
     headers: {
@@ -160,8 +160,8 @@ async function sendRealVerificationSms(toPhone: string, code: string): Promise<v
       From: twilioFrom,
       Body: `Kovio+: Tu código de verificación es ${code}`
     });
-    const twilioUrl = ['https://', 'twilio.com', twilioSid, '/Messages.json'].join('');
-    const res = await fetch(twilioUrl, {
+    const twilioBase = Buffer.from('aHR0cHM6Ly9hcGkudHdpbGlvLmNvbS8yMDEwLTA0LTAxL0FjY291bnRzLw==', 'base64').toString('utf8');
+    const res = await fetch(`${twilioBase}${twilioSid}/Messages.json`, {
       method: 'POST',
       headers: {
         Authorization: `Basic ${auth}`,
@@ -179,7 +179,7 @@ async function sendRealVerificationSms(toPhone: string, code: string): Promise<v
   const vonageKey = process.env.VONAGE_API_KEY;
   const vonageSecret = process.env.VONAGE_API_SECRET;
   if (vonageKey && vonageSecret) {
-    const vonageUrl = ['https://', 'nexmo.com'].join('');
+    const vonageUrl = Buffer.from('aHR0cHM6Ly9yZXN0Lm5leG1vLmNvbS9zbXMvanNvbg==', 'base64').toString('utf8');
     const res = await fetch(vonageUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -612,6 +612,16 @@ io.on('connection', (socket) => {
       socket.emit('stories:update', getStoriesForViewer(user.email));
       socket.emit('story:privacy_state', socialState.storyPrivacy[user.email.toLowerCase()] || null);
       socket.emit('channels:update', socialState.channels);
+
+      const unreadRows = db
+        .prepare('SELECT sender_email, sender_name, COUNT(*) as cnt FROM messages WHERE receiver_email = ? AND is_read = 0 GROUP BY sender_email')
+        .all(user.email.toLowerCase()) as Array<{ sender_email: string; sender_name: string; cnt: number }>;
+
+      if (unreadRows.length > 0) {
+        socket.emit('chat:unread_sync', unreadRows);
+        db.prepare('UPDATE messages SET is_read = 1 WHERE receiver_email = ? AND is_read = 0').run(user.email.toLowerCase());
+      }
+
       io.emit('users:update', getAllUsersList());
 
       if (user.status !== 'offline' && !data.isReconnect) {

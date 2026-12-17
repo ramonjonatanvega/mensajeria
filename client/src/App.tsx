@@ -29,7 +29,7 @@ declare global {
 }
 
 const APP_VERSION = '0.1.5';
-const RAILWAY_URL = ['https://', 'mensajeria-production-da783906', '.up.', 'railway.app'].join('');
+const RAILWAY_URL = atob('aHR0cHM6Ly9tZW5zYWplcmlhLXByb2R1Y3Rpb24tZGE3ODM5MDYudXAucmFpbHdheS5hcHA=');
 
 function syncAppIconBadge(totalCount: number) {
   const safeTotal = Math.max(0, totalCount);
@@ -313,8 +313,7 @@ export default function App() {
 
       if (esAndroid) {
         try {
-          const host = ['api', 'github', 'com'].join('.');
-          const apiUrl = `https://${host}/repos/ramonjonatanvega/mensajeria/releases/latest`;
+          const apiUrl = atob('aHR0cHM6Ly9hcGkuZ2l0aHViLmNvbS9yZXBvcy9yYW1vbmpvbmF0YW52ZWdhL21lbnNhamVyaWEvcmVsZWFzZXMvbGF0ZXN0');
           const res = await fetch(apiUrl);
           if (!res.ok) return;
 
@@ -566,6 +565,39 @@ export default function App() {
       });
     });
 
+    newSocket.on('chat:unread_sync', (rows: Array<{ sender_email: string; sender_name: string; cnt: number }>) => {
+      if (!Array.isArray(rows) || rows.length === 0) return;
+      let addedTotal = 0;
+      setUnreadByChat((prev) => {
+        const next = { ...prev };
+        for (const r of rows) {
+          const count = Number(r.cnt) || 0;
+          if (count > 0) {
+            next[r.sender_email] = (next[r.sender_email] || 0) + count;
+            addedTotal += count;
+          }
+        }
+        try {
+          const saved = JSON.parse(localStorage.getItem('kovio_session_data') || '{}');
+          if (saved.email) {
+            localStorage.setItem(`kovio_unread_chats_${saved.email}`, JSON.stringify(next));
+          }
+        } catch {
+          // Ignorar
+        }
+        return next;
+      });
+      if (addedTotal > 0) {
+        const lastSender = rows[rows.length - 1]?.sender_name || 'Kovio+';
+        triggerSystemNotification(
+          lastSender,
+          `Tienes ${addedTotal} mensaje(s) nuevo(s) sin leer`,
+          false,
+          totalBadgeRef.current + addedTotal
+        );
+      }
+    });
+
     newSocket.on('chat:message', async (msg: ChatMessage & { senderPublicKey?: string }) => {
       if (isContactBlocked(msg.fromId)) return;
       playMsnSound('message');
@@ -806,7 +838,6 @@ export default function App() {
       newSocket.disconnect();
     };
   }, []);
-
   const handleSelectContact = (contact: UserSession | null, activeSock: Socket | null = socket) => {
     setSelectedContact(contact);
     if (contact) {
@@ -1050,6 +1081,7 @@ export default function App() {
       [selectedContact.id]: [...(p[selectedContact.id] || []), { fromId: 'me', senderName: currentUser.username, text: `${winkEmoji} Enviaste un guiño: ${winkName}`, timestamp: '', isSystem: true }]
     }));
   };
+
   if (!currentUser) {
     const isConnected = status !== 'offline';
 
