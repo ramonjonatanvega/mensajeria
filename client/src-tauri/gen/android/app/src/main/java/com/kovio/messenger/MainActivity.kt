@@ -1,3 +1,4 @@
+
 package com.kovio.messenger
 
 import android.Manifest
@@ -11,12 +12,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.RingtoneManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.ContactsContract
-import android.provider.Settings
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -71,7 +70,6 @@ class MainActivity : TauriActivity() {
 
     createNotificationChannels()
     startKeepAliveService()
-    requestIgnoreBatteryOptimizationsIfNeeded()
   }
 
   override fun onResume() {
@@ -87,25 +85,6 @@ class MainActivity : TauriActivity() {
     super.onWebViewCreate(webView)
     webView.addJavascriptInterface(ContactsBridge(), "KovioContacts")
     webView.addJavascriptInterface(NativeNotificationsBridge(), "KovioNative")
-  }
-
-  /**
-   * Pide exclusión de optimización de batería en Android/Xiaomi para que el servicio
-   * KovioKeepAliveService siga recibiendo mensajes y llamadas con la pantalla apagada.
-   */
-  private fun requestIgnoreBatteryOptimizationsIfNeeded() {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-      try {
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-          val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-            data = Uri.parse("package:$packageName")
-          }
-          startActivity(intent)
-        }
-      } catch (_: Exception) {
-      }
-    }
   }
 
   private fun startKeepAliveService() {
@@ -203,6 +182,7 @@ class MainActivity : TauriActivity() {
     } catch (_: Exception) {
     }
   }
+
   /**
    * Envía broadcasts de conteo a lanzadores Android / MIUI / HyperOS / Samsung / Huawei.
    */
@@ -227,8 +207,6 @@ class MainActivity : TauriActivity() {
 
   /**
    * Puente JavaScript expuesto como `window.KovioNative`.
-   * - updateBadge(totalCount): actualiza el globo rojo en el icono de la app (incluyendo Xiaomi/Android 8+).
-   * - showNotification(...): publica la notificación en la cortina del móvil, enciende pantalla y suma el globo.
    */
   inner class NativeNotificationsBridge {
     @JavascriptInterface
@@ -243,8 +221,6 @@ class MainActivity : TauriActivity() {
         return
       }
 
-      // En Android 8+ / Xiaomi HyperOS / MIUI, el lanzador requiere una notificación activa
-      // con .setNumber(safeCount) para dibujar el globo rojo con el número sobre el icono.
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
         ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
       ) {
@@ -343,7 +319,6 @@ class MainActivity : TauriActivity() {
       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
       nm.notify(notifId, notification)
 
-      // Si es una llamada entrante, trae la actividad al frente para mostrar el deslizador estilo WhatsApp
       if (isCall) {
         try {
           startActivity(openIntent)
