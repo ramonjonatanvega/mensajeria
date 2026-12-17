@@ -25,8 +25,8 @@ import org.json.JSONArray
 
 class MainActivity : TauriActivity() {
   companion object {
-    const val MSG_CHANNEL_ID = "kovio_messages_channel"
-    const val CALL_CHANNEL_ID = "kovio_calls_channel"
+    const val MSG_CHANNEL_ID = "kovio_messages_channel_v2"
+    const val CALL_CHANNEL_ID = "kovio_calls_channel_v2"
     const val BADGE_NOTIF_ID = 8001
     const val CALL_NOTIF_ID = 8002
   }
@@ -34,6 +34,7 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
 
+    // Solicita permisos necesarios en tiempo de ejecución (micrófono, cámara, contactos y notificaciones)
     val permissions = mutableListOf(
       Manifest.permission.RECORD_AUDIO,
       Manifest.permission.CAMERA,
@@ -52,11 +53,27 @@ class MainActivity : TauriActivity() {
       ActivityCompat.requestPermissions(this, missingPermissions.toTypedArray(), 1001)
     }
 
-      createNotificationChannels()
+    createNotificationChannels()
     startKeepAliveService()
   }
 
+  /**
+   * Al volver a abrir la actividad desde una notificación de llamada o mensaje,
+   * limpia automáticamente la notificación de llamada entrante.
+   */
+  override fun onResume() {
+    super.onResume()
+    try {
+      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      nm.cancel(CALL_NOTIF_ID)
+    } catch (_: Exception) {
+    }
+  }
 
+  /**
+   * Registra los puentes JavaScript en el WebView para que React pueda leer contactos
+   * y lanzar notificaciones nativas, tonos de llamada y globos (badges) en el icono.
+   */
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     webView.addJavascriptInterface(ContactsBridge(), "KovioContacts")
@@ -78,6 +95,9 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  /**
+   * Arranca el servicio en primer plano para mantener activo Socket.IO en Android.
+   */
   private fun startKeepAliveService() {
     try {
       val serviceIntent = Intent(this, KovioKeepAliveService::class.java)
@@ -90,9 +110,19 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  /**
+   * Crea los canales de notificación de alta prioridad (Android 8+) con sonido,
+   * vibración y soporte de globo numérico en el icono de la aplicación.
+   */
   private fun createNotificationChannels() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+      val msgSoundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+      val msgAudioAttrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+        .build()
 
       val msgChannel = NotificationChannel(
         MSG_CHANNEL_ID,
@@ -101,11 +131,13 @@ class MainActivity : TauriActivity() {
       ).apply {
         description = "Notificaciones de mensajes nuevos en Kovio+"
         enableVibration(true)
+        vibrationPattern = longArrayOf(0, 220, 120, 220)
+        setSound(msgSoundUri, msgAudioAttrs)
         setShowBadge(true)
       }
 
       val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-      val audioAttrs = AudioAttributes.Builder()
+      val callAudioAttrs = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
         .build()
@@ -117,7 +149,8 @@ class MainActivity : TauriActivity() {
       ).apply {
         description = "Alertas de llamadas entrantes en Kovio+"
         enableVibration(true)
-        setSound(ringtoneUri, audioAttrs)
+        vibrationPattern = longArrayOf(0, 600, 350, 600, 350, 600)
+        setSound(ringtoneUri, callAudioAttrs)
         setShowBadge(true)
       }
 
@@ -126,6 +159,9 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  /**
+   * Aplica el contador numérico en lanzadores Xiaomi / MIUI / HyperOS.
+   */
   private fun applyMiuiBadge(notification: Notification, count: Int) {
     try {
       val field = notification.javaClass.getDeclaredField("extraNotification")
@@ -135,7 +171,10 @@ class MainActivity : TauriActivity() {
     } catch (_: Exception) {
     }
   }
-
+  /**
+   * Envía broadcasts estándar y específicos de Xiaomi/MIUI para actualizar el globo numérico
+   * sobre el icono de Kovio+ en la pantalla de inicio.
+   */
   private fun applyLauncherBadgeCount(count: Int) {
     val safeCount = count.coerceAtLeast(0)
     try {
@@ -155,6 +194,10 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  /**
+   * Puente JavaScript expuesto como `window.KovioNative` para notificaciones nativas,
+   * alertas de llamada a pantalla completa y contadores de icono.
+   */
   inner class NativeNotificationsBridge {
     @JavascriptInterface
     fun updateBadge(totalCount: Int) {
@@ -165,6 +208,15 @@ class MainActivity : TauriActivity() {
       if (safeCount == 0) {
         nm.cancel(BADGE_NOTIF_ID)
         nm.cancel(CALL_NOTIF_ID)
+      }
+    }
+
+    @JavascriptInterface
+    fun cancelCallNotification() {
+      try {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(CALL_NOTIF_ID)
+      } catch (_: Exception) {
       }
     }
 
@@ -180,7 +232,7 @@ class MainActivity : TauriActivity() {
       }
 
       val openIntent = Intent(this@MainActivity, MainActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
       }
       val pendingIntent = PendingIntent.getActivity(
         this@MainActivity,
@@ -192,17 +244,29 @@ class MainActivity : TauriActivity() {
       val channelId = if (isCall) CALL_CHANNEL_ID else MSG_CHANNEL_ID
       val notifId = if (isCall) CALL_NOTIF_ID else BADGE_NOTIF_ID
 
-      val notification = NotificationCompat.Builder(this@MainActivity, channelId)
+      val builder = NotificationCompat.Builder(this@MainActivity, channelId)
         .setSmallIcon(R.mipmap.ic_launcher)
         .setContentTitle(title)
         .setContentText(body)
         .setNumber(safeCount)
         .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
         .setPriority(NotificationCompat.PRIORITY_MAX)
+        .setDefaults(NotificationCompat.DEFAULT_ALL)
         .setCategory(if (isCall) NotificationCompat.CATEGORY_CALL else NotificationCompat.CATEGORY_MESSAGE)
         .setAutoCancel(true)
         .setContentIntent(pendingIntent)
-        .build()
+
+      // Si es una llamada entrante, activa FullScreenIntent y vibración continua estilo WhatsApp
+      if (isCall) {
+        builder
+          .setOngoing(true)
+          .setFullScreenIntent(pendingIntent, true)
+      }
+
+      val notification = builder.build()
+      if (isCall) {
+        notification.flags = notification.flags or Notification.FLAG_INSISTENT
+      }
 
       applyMiuiBadge(notification, safeCount)
 
@@ -211,6 +275,10 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  /**
+   * Puente JavaScript expuesto como `window.KovioContacts` para leer los teléfonos
+   * de la agenda nativa del dispositivo Android.
+   */
   inner class ContactsBridge {
     @JavascriptInterface
     fun getPhoneNumbers(): String {

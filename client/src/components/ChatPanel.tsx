@@ -15,7 +15,8 @@ import {
   ChevronDown, ChevronRight, MessageSquare, Phone, Video,
   Palette, List, Mail, Pencil, X, Ban, UserCheck, Mic, Check, CheckCheck,
   PhoneIncoming, PhoneOutgoing, PhoneMissed, Trash2, Lock, Sparkles,
-  Plus, Users, UserX, Heart, Radio, Image as ImageIcon, MoreVertical
+  Plus, Users, UserX, Heart, Radio, Image as ImageIcon, MoreVertical,
+  PhoneCall, PhoneOff, ShieldCheck
 } from 'lucide-react';
 
 declare global {
@@ -182,8 +183,23 @@ interface ChatPanelProps {
   gameInvite: { fromId: string; senderName: string; gameType: 'tictactoe' | 'checkers' } | null;
   onAcceptGame: () => void;
   onDeclineGame: () => void;
-  incomingCall: { fromId: string; senderName: string; offer: RTCSessionDescriptionInit; withVideo: boolean } | null;
-  activeCall: { opponentId: string; opponentName: string; isCaller: boolean; withVideo: boolean; offer?: RTCSessionDescriptionInit | null } | null;
+  incomingCall: {
+    fromId: string;
+    fromEmail?: string;
+    senderName: string;
+    senderAvatar?: string;
+    offer: RTCSessionDescriptionInit;
+    withVideo: boolean;
+  } | null;
+  activeCall: {
+    opponentId: string;
+    opponentEmail?: string;
+    opponentName: string;
+    opponentAvatar?: string;
+    isCaller: boolean;
+    withVideo: boolean;
+    offer?: RTCSessionDescriptionInit | null;
+  } | null;
   callHistory: CallLogEntry[];
   onClearCallHistory: () => void;
   onCallFromHistory: (entry: CallLogEntry) => void;
@@ -315,7 +331,6 @@ function KovioBotAvatar({ name, className }: { name: string; className: string }
     </div>
   );
 }
-
 export function ChatPanel(props: ChatPanelProps) {
   const {
     socket, currentUser, otherUsers,
@@ -524,6 +539,12 @@ export function ChatPanel(props: ChatPanelProps) {
     const myEmail = currentUser.email.trim().toLowerCase();
     return stories.filter((s) => (s.user_email || '').trim().toLowerCase() === myEmail);
   }, [stories, currentUser.email]);
+
+  const isIncomingBlocked = incomingCall
+    ? blockedUsers.includes(incomingCall.fromEmail || '') ||
+      otherUsers.some((u) => u.id === incomingCall.fromId && blockedUsers.includes(u.email))
+    : false;
+
   return (
     <div className={`w-full h-full min-h-0 flex-1 flex flex-col md:flex-row p-1 md:p-3 gap-2 md:gap-3 max-w-6xl mx-auto overflow-hidden ${isNudging ? 'animate-nudge' : ''}`}>
       <style>{`
@@ -536,6 +557,90 @@ export function ChatPanel(props: ChatPanelProps) {
           padding: 0 !important;
         }
       `}</style>
+
+      {/* =====================================================================
+          PANTALLA COMPLETA DE LLAMADA ENTRANTE ESTILO WHATSAPP + KOVIO+
+          (Visible encima de toda la aplicación aunque estés en otro chat o lista)
+         ===================================================================== */}
+      {incomingCall && !isIncomingBlocked && (
+        <div className="fixed inset-0 z-50 flex flex-col justify-between bg-gradient-to-b from-[#06182c] via-[#0b3354] to-[#08243b] text-white p-6 select-none animate-fade-in">
+          <div className="flex flex-col items-center pt-6 text-center">
+            <div className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-white/12 border border-white/20 text-xs font-bold text-sky-200 mb-4 backdrop-blur-md">
+              <ShieldCheck className="w-4 h-4 text-emerald-400" />
+              <span>{incomingCall.withVideo ? 'Videollamada entrante · Kovio+' : 'Llamada de voz entrante · Kovio+'}</span>
+            </div>
+
+            <h2 className="text-3xl font-black tracking-tight drop-shadow-md">
+              {incomingCall.senderName}
+            </h2>
+            <p className="mt-1.5 text-sm font-bold text-emerald-300 animate-pulse">
+              {incomingCall.withVideo ? '📹 Te invita a una videollamada...' : '📞 Llamando...'}
+            </p>
+          </div>
+
+          {/* Avatar grande pulsante en el centro */}
+          <div className="my-auto flex flex-col items-center justify-center">
+            <div className="relative flex items-center justify-center">
+              <span className="absolute w-48 h-48 rounded-full bg-emerald-400/20 animate-ping" />
+              <span className="absolute w-40 h-40 rounded-full bg-sky-400/25 animate-pulse" />
+              <div className="relative w-32 h-32 sm:w-36 sm:h-36 rounded-full p-1 bg-gradient-to-tr from-[#22c55e] via-white to-[#0ea5e9] shadow-[0_0_40px_rgba(34,197,94,0.5)] overflow-hidden">
+                {renderAvatar(
+                  { username: incomingCall.senderName, avatar: incomingCall.senderAvatar || incomingCall.senderName },
+                  'w-full h-full rounded-full'
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Botones grandes de Rechazar y Contestar estilo WhatsApp */}
+          <div className="pb-8 flex items-center justify-center gap-14 sm:gap-20">
+            <div className="flex flex-col items-center gap-2">
+              <button
+                type="button"
+                onClick={onDeclineCall}
+                title="Rechazar llamada"
+                className="w-16 h-16 sm:w-18 sm:h-18 rounded-full bg-red-600 hover:bg-red-500 active:scale-95 text-white flex items-center justify-center shadow-[0_0_25px_rgba(239,68,68,0.65)] transition cursor-pointer"
+              >
+                <PhoneOff className="w-7 h-7" />
+              </button>
+              <span className="text-xs font-bold text-red-200">Rechazar</span>
+            </div>
+
+            <div className="flex flex-col items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  if (incomingCall.fromEmail) saveContactToBook(incomingCall.fromEmail);
+                  onAcceptCall();
+                }}
+                title="Contestar llamada"
+                className="w-16 h-16 sm:w-18 sm:h-18 rounded-full bg-[#22c55e] hover:bg-emerald-400 active:scale-95 text-white flex items-center justify-center shadow-[0_0_28px_rgba(34,197,94,0.75)] animate-bounce transition cursor-pointer"
+              >
+                {incomingCall.withVideo ? <Video className="w-7 h-7" /> : <PhoneCall className="w-7 h-7" />}
+              </button>
+              <span className="text-xs font-bold text-emerald-200">Contestar</span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          PANTALLA COMPLETA DE LLAMADA EN CURSO / SALIENTE (MsnCallPanel)
+          (Global para que nunca se cierre si navegas entre chats)
+         ===================================================================== */}
+      {activeCall && (
+        <MsnCallPanel
+          socket={socket}
+          opponentId={activeCall.opponentId}
+          opponentEmail={activeCall.opponentEmail}
+          opponentName={activeCall.opponentName}
+          opponentAvatar={activeCall.opponentAvatar}
+          isCaller={activeCall.isCaller}
+          withVideo={activeCall.withVideo}
+          incomingOffer={activeCall.offer}
+          onEndCall={onEndCall}
+        />
+      )}
 
       {/* Columna Izquierda: Perfil del usuario, pestañas Chats/Novedades/Llamadas y contenido */}
       <div className={`${activeTargetId ? 'hidden md:flex' : 'flex flex-1 h-full min-h-0 md:flex-none'} w-full md:w-80 bg-white/95 backdrop-blur-md rounded-2xl md:rounded-xl shadow-xl border border-white/80 flex-col overflow-hidden`}>
@@ -564,7 +669,6 @@ export function ChatPanel(props: ChatPanelProps) {
           </div>
 
           <div className="flex items-center gap-3">
-            {/* Avatar con menú desplegable para cambiar o eliminar foto */}
             <div className="relative">
               <div
                 onClick={() => setShowAvatarMenu((prev) => !prev)}
@@ -615,7 +719,6 @@ export function ChatPanel(props: ChatPanelProps) {
               )}
             </div>
 
-            {/* Nick, estado de conexión, subnick y canción en reproducción */}
             <div className="flex-1 min-w-0">
               <div className="flex items-center gap-1">
                 <span className="font-bold truncate drop-shadow">{currentUser.username}</span>
@@ -650,7 +753,6 @@ export function ChatPanel(props: ChatPanelProps) {
             </div>
           </div>
 
-          {/* Barra de acciones rápidas */}
           <div className="mt-2.5 pt-1.5 border-t border-white/25 flex items-center gap-2">
             <button type="button" onClick={() => alert(`Bandeja de correo de ${currentUser.email}: 0 mensajes sin leer.`)} title="Correo Kovio+" className="p-1 hover:bg-white/20 rounded cursor-pointer"><Mail className="w-4 h-4" /></button>
             <button type="button" onClick={() => setShowGroupModal(true)} title="Crear Chat Grupal" className="p-1 hover:bg-white/20 rounded cursor-pointer"><UserPlus className="w-4 h-4" /></button>
@@ -659,7 +761,6 @@ export function ChatPanel(props: ChatPanelProps) {
           </div>
         </div>
 
-        {/* Creador y Visor de estados */}
         <MsnStoriesBar
           hideStrip={true}
           currentUser={currentUser}
@@ -674,7 +775,7 @@ export function ChatPanel(props: ChatPanelProps) {
           }}
         />
 
-        {/* Selector de 3 pestañas estilo WhatsApp + Kovio+: Chats | Novedades | Llamadas */}
+        {/* Selector de 3 pestañas: Chats | Novedades | Llamadas */}
         <div className="grid grid-cols-3 bg-gradient-to-r from-[#e0f2fe] via-[#f0f9ff] to-[#dcfce7] border-b border-sky-200 p-1 gap-1 shrink-0">
           <button
             type="button"
@@ -729,7 +830,6 @@ export function ChatPanel(props: ChatPanelProps) {
           </button>
         </div>
 
-        {/* Buscador contextual */}
         <div className="p-2 bg-sky-50 border-b border-sky-200 flex items-center gap-1.5 shrink-0">
           <Search className="w-3.5 h-3.5 text-sky-600 ml-1" />
           <input
@@ -751,7 +851,6 @@ export function ChatPanel(props: ChatPanelProps) {
             </button>
           )}
         </div>
-
         {/* PESTAÑA 2: NOVEDADES */}
         {sidebarTab === 'updates' ? (
           <div className="p-3 flex-1 min-h-0 overflow-y-auto space-y-3 bg-gradient-to-b from-[#f4fbff] via-white to-[#f0fdf4] relative">
@@ -1180,6 +1279,7 @@ export function ChatPanel(props: ChatPanelProps) {
           </div>
         )}
       </div>
+
       {/* Columna Derecha: Canal abierto, Conversación individual/grupal o Bienvenida */}
       <div className={`${activeTargetId ? 'flex' : 'hidden md:flex'} flex-1 h-full min-h-0 bg-white/95 backdrop-blur-md rounded-2xl md:rounded-xl shadow-xl border border-white/80 flex-col overflow-hidden relative`}>
         {activeWink && (
@@ -1389,10 +1489,24 @@ export function ChatPanel(props: ChatPanelProps) {
                 <div className="flex items-center gap-1.5 shrink-0">
                   {!isSelectedContactBlocked && (
                     <>
-                      <button type="button" onClick={() => onStartCall(false)} title="Llamar" className="msn-btn-glossy px-2.5 py-1.5 rounded text-xs font-bold text-sky-950 flex items-center gap-1 cursor-pointer">
+                      <button
+                        type="button"
+                        onClick={() => onStartCall(false)}
+                        title={selectedContact.status === 'offline' ? 'El contacto está desconectado' : 'Llamar'}
+                        className={`msn-btn-glossy px-2.5 py-1.5 rounded text-xs font-bold text-sky-950 flex items-center gap-1 cursor-pointer ${
+                          selectedContact.status === 'offline' ? 'opacity-50' : ''
+                        }`}
+                      >
                         <Phone className="w-3.5 h-3.5 text-emerald-600" /> <span className="hidden sm:inline">Llamar</span>
                       </button>
-                      <button type="button" onClick={() => onStartCall(true)} title="Videollamada" className="msn-btn-glossy px-2.5 py-1.5 rounded text-xs font-bold text-sky-950 flex items-center gap-1 cursor-pointer">
+                      <button
+                        type="button"
+                        onClick={() => onStartCall(true)}
+                        title={selectedContact.status === 'offline' ? 'El contacto está desconectado' : 'Videollamada'}
+                        className={`msn-btn-glossy px-2.5 py-1.5 rounded text-xs font-bold text-sky-950 flex items-center gap-1 cursor-pointer ${
+                          selectedContact.status === 'offline' ? 'opacity-50' : ''
+                        }`}
+                      >
                         <Video className="w-3.5 h-3.5 text-sky-600" /> <span className="hidden sm:inline">Vídeo</span>
                       </button>
                     </>
@@ -1425,31 +1539,6 @@ export function ChatPanel(props: ChatPanelProps) {
                 </div>
               )}
             </div>
-
-            {selectedContact && !isSelectedContactBlocked && incomingCall && incomingCall.fromId === selectedContact.id && (
-              <div className="bg-emerald-50 border-b border-emerald-300 px-3 py-2 flex items-center justify-between text-xs shrink-0">
-                <span className="font-bold text-emerald-900 animate-pulse">
-                  📞 {incomingCall.senderName} te está llamando ({incomingCall.withVideo ? 'Videollamada' : 'Voz'})...
-                </span>
-                <div className="flex gap-1.5">
-                  <button type="button" onClick={onAcceptCall} className="px-2.5 py-1 bg-emerald-600 text-white rounded font-semibold cursor-pointer">Contestar</button>
-                  <button type="button" onClick={onDeclineCall} className="px-2.5 py-1 bg-red-600 text-white rounded font-semibold cursor-pointer">Rechazar</button>
-                </div>
-              </div>
-            )}
-
-            {selectedContact && activeCall && activeCall.opponentId === selectedContact.id && (
-              <MsnCallPanel
-                socket={socket}
-                opponentId={selectedContact.id}
-                opponentName={selectedContact.username}
-                isCaller={activeCall.isCaller}
-                withVideo={activeCall.withVideo}
-                incomingOffer={activeCall.offer}
-                onEndCall={onEndCall}
-              />
-            )}
-
             {selectedContact && !isSelectedContactBlocked && gameInvite && gameInvite.fromId === selectedContact.id && (
               <div className="bg-teal-50 border-b border-teal-300 px-3 py-2 flex items-center justify-between text-xs shrink-0">
                 <span className="font-semibold text-teal-900">

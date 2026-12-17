@@ -23,14 +23,20 @@ declare global {
   interface Window {
     KovioNative?: {
       updateBadge: (totalCount: number) => void;
+      cancelCallNotification?: () => void;
       showNotification: (title: string, body: string, isCall: boolean, totalBadge: number) => void;
     };
   }
 }
 
-const APP_VERSION = '0.1.5';
+const APP_VERSION = '0.1.6';
 const RAILWAY_URL = atob('aHR0cHM6Ly9tZW5zYWplcmlhLXByb2R1Y3Rpb24tZGE3ODM5MDYudXAucmFpbHdheS5hcHA=');
 
+/**
+ * Sincroniza el globo numérico (badge) del icono de la app en:
+ * 1) Android WebView / Xiaomi MIUI mediante window.KovioNative.updateBadge()
+ * 2) Escritorio (EXE/macOS), iOS y navegadores mediante navigator.setAppBadge()
+ */
 function syncAppIconBadge(totalCount: number) {
   const safeTotal = Math.max(0, totalCount);
   try {
@@ -55,6 +61,10 @@ function syncAppIconBadge(totalCount: number) {
   }
 }
 
+/**
+ * Muestra una notificación nativa del sistema operativo (Android, Windows EXE, iOS o Web)
+ * cuando llega una llamada entrante o un mensaje fuera del chat activo.
+ */
 function triggerSystemNotification(title: string, body: string, isCall: boolean, totalBadge: number) {
   const safeTotal = Math.max(1, totalBadge);
   try {
@@ -63,12 +73,17 @@ function triggerSystemNotification(title: string, body: string, isCall: boolean,
       return;
     }
   } catch {
-    // Continuar con Web Notification en escritorio
+    // Continuar con Web Notification en escritorio/navegador
   }
   try {
     if ('Notification' in window) {
-      if (Notification.permission === 'granted' && document.visibilityState !== 'visible') {
-        new Notification(title, { body, icon: '/favicon.ico' });
+      if (Notification.permission === 'granted' && (isCall || document.visibilityState !== 'visible')) {
+        new Notification(title, {
+          body,
+          icon: '/favicon.ico',
+          tag: isCall ? 'kovio_incoming_call' : 'kovio_new_message',
+          requireInteraction: isCall
+        });
       } else if (Notification.permission === 'default') {
         Notification.requestPermission().catch(() => {});
       }
@@ -78,6 +93,9 @@ function triggerSystemNotification(title: string, body: string, isCall: boolean,
   }
 }
 
+/**
+ * Genera mediante Web Audio API un efecto vibratorio estilo zumbido clásico de MSN.
+ */
 function playSynthMsnNudge() {
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const ctx = new AudioCtx();
@@ -102,6 +120,9 @@ function playSynthMsnNudge() {
   });
 }
 
+/**
+ * Reproduce efectos de sonido de Kovio+ (zumbido, nuevo mensaje, inicio de sesión, guiño o llamada).
+ */
 function playMsnSound(type: 'nudge' | 'message' | 'login' | 'wink' | 'call') {
   const soundFiles: Partial<Record<typeof type, string>> = {
     nudge: '/sounds/nudge.mp3',
@@ -144,6 +165,7 @@ export default function App() {
   const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({});
   const [inputText, setInputText] = useState('');
 
+  // Contadores persistentes de mensajes no leídos por chat y llamadas perdidas sin ver
   const [unreadByChat, setUnreadByChat] = useState<Record<string, number>>({});
   const [unseenMissedCalls, setUnseenMissedCalls] = useState<number>(0);
 
@@ -158,13 +180,33 @@ export default function App() {
   const [activeWink, setActiveWink] = useState<{ emoji: string; name: string; sender: string } | null>(null);
   const [gameInvite, setGameInvite] = useState<{ fromId: string; senderName: string; gameType: 'tictactoe' | 'checkers' } | null>(null);
   const [activeGame, setActiveGame] = useState<{ opponentId: string; gameType: 'tictactoe' | 'checkers'; myTurn: boolean } | null>(null);
-  const [incomingCall, setIncomingCall] = useState<{ fromId: string; senderName: string; offer: RTCSessionDescriptionInit; withVideo: boolean } | null>(null);
-  const [activeCall, setActiveCall] = useState<{ opponentId: string; opponentName: string; isCaller: boolean; withVideo: boolean; offer?: RTCSessionDescriptionInit | null } | null>(null);
+
+  // Estado de llamada entrante y llamada activa (incluyen email y avatar fijo para no romperse al reconectar)
+  const [incomingCall, setIncomingCall] = useState<{
+    fromId: string;
+    fromEmail?: string;
+    senderName: string;
+    senderAvatar?: string;
+    offer: RTCSessionDescriptionInit;
+    withVideo: boolean;
+  } | null>(null);
+
+  const [activeCall, setActiveCall] = useState<{
+    opponentId: string;
+    opponentEmail?: string;
+    opponentName: string;
+    opponentAvatar?: string;
+    isCaller: boolean;
+    withVideo: boolean;
+    offer?: RTCSessionDescriptionInit | null;
+  } | null>(null);
+
   const [callHistory, setCallHistory] = useState<CallLogEntry[]>([]);
   const [typingUser, setTypingUser] = useState<string | null>(null);
   const [toastUser, setToastUser] = useState<UserSession | null>(null);
   const [androidUpdate, setAndroidUpdate] = useState<{ version: string; url: string } | null>(null);
 
+  // Estados del formulario de acceso, registro y recuperación de contraseña
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [dialCode, setDialCode] = useState('+34');
@@ -183,13 +225,18 @@ export default function App() {
   const e2eeKeysRef = useRef<{ privateKey: CryptoKey; publicKeyJwk: string } | null>(null);
   const peerKeysRef = useRef<Record<string, string>>({});
   const usersRef = useRef<UserSession[]>([]);
-  const incomingCallRef = useRef<{ fromId: string; senderName: string; offer: RTCSessionDescriptionInit; withVideo: boolean } | null>(null);
+  const incomingCallRef = useRef<typeof incomingCall>(null);
+  const activeCallRef = useRef<typeof activeCall>(null);
   const activeTargetIdRef = useRef<string | undefined>(undefined);
   const totalBadgeRef = useRef<number>(0);
 
   useEffect(() => {
     incomingCallRef.current = incomingCall;
   }, [incomingCall]);
+
+  useEffect(() => {
+    activeCallRef.current = activeCall;
+  }, [activeCall]);
 
   useEffect(() => {
     activeTargetIdRef.current = selectedGroup ? selectedGroup.id : selectedContact?.id;
@@ -199,7 +246,6 @@ export default function App() {
     () => Object.values(unreadByChat).reduce((acc, n) => acc + n, 0),
     [unreadByChat]
   );
-
   const totalBadgeCount = totalUnreadMessages + unseenMissedCalls + (incomingCall ? 1 : 0);
 
   useEffect(() => {
@@ -207,6 +253,33 @@ export default function App() {
     syncAppIconBadge(totalBadgeCount);
   }, [totalBadgeCount]);
 
+  // Tono de llamada entrante estilo WhatsApp + vibración periódica mientras suena incomingCall
+  useEffect(() => {
+    if (!incomingCall) {
+      try {
+        window.KovioNative?.cancelCallNotification?.();
+      } catch {
+        // Ignorar
+      }
+      return;
+    }
+
+    const ringInterval = window.setInterval(() => {
+      playMsnSound('call');
+      if (navigator.vibrate) {
+        navigator.vibrate([450, 250, 450]);
+      }
+    }, 2400);
+
+    return () => {
+      window.clearInterval(ringInterval);
+      if (navigator.vibrate) {
+        navigator.vibrate(0);
+      }
+    };
+  }, [incomingCall]);
+
+  // Carga historial de llamadas, contadores de no leídos y privacidad de estados desde localStorage
   useEffect(() => {
     if (!currentUser?.email) {
       setCallHistory([]);
@@ -297,9 +370,10 @@ export default function App() {
     });
   };
 
-  const isContactBlocked = (senderId: string) => {
+  const isContactBlocked = (senderId: string, senderEmail?: string) => {
     try {
       const blocked: string[] = JSON.parse(localStorage.getItem('kovio_blocked_users') || '[]');
+      if (senderEmail && blocked.includes(senderEmail)) return true;
       const sender = usersRef.current.find((u) => u.id === senderId);
       return sender ? blocked.includes(sender.email) : false;
     } catch {
@@ -307,6 +381,7 @@ export default function App() {
     }
   };
 
+  // Comprueba actualizaciones al iniciar (APK en Android o Tauri updater en escritorio)
   useEffect(() => {
     const verificarActualizacion = async () => {
       const esAndroid = /Android/i.test(navigator.userAgent);
@@ -349,6 +424,8 @@ export default function App() {
 
     verificarActualizacion();
   }, []);
+
+  // Conexión en tiempo real Socket.IO con Railway
   useEffect(() => {
     const serverUrl = import.meta.env.VITE_SERVER_URL || RAILWAY_URL;
     const newSocket = io(serverUrl, {
@@ -409,7 +486,6 @@ export default function App() {
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
-
     newSocket.on('auth:token_expired', () => {
       localStorage.removeItem('kovio_session_data');
       setIsLoggingIn(false);
@@ -491,6 +567,45 @@ export default function App() {
       });
 
       setUsers(u);
+
+      // Si hay una llamada activa y el oponente cambia de socket.id al reconectarse,
+      // actualizamos su opponentId sin desmontar MsnCallPanel; si pasa a offline, cerramos la llamada.
+      setActiveCall((currCall) => {
+        if (!currCall) return null;
+        const matched = currCall.opponentEmail
+          ? u.find((item) => item.email === currCall.opponentEmail)
+          : u.find((item) => item.id === currCall.opponentId);
+
+        if (!matched || matched.status === 'offline') {
+          return null;
+        }
+        if (matched.id !== currCall.opponentId) {
+          return {
+            ...currCall,
+            opponentId: matched.id,
+            opponentName: matched.username,
+            opponentAvatar: matched.avatar
+          };
+        }
+        return currCall;
+      });
+
+      // Si la persona que nos estaba llamando se desconecta, limpiamos el aviso de llamada entrante
+      setIncomingCall((currInc) => {
+        if (!currInc) return null;
+        const matched = currInc.fromEmail
+          ? u.find((item) => item.email === currInc.fromEmail)
+          : u.find((item) => item.id === currInc.fromId);
+
+        if (!matched || matched.status === 'offline') {
+          return null;
+        }
+        if (matched.id !== currInc.fromId) {
+          return { ...currInc, fromId: matched.id };
+        }
+        return currInc;
+      });
+
       setSelectedContact((curr) => {
         if (!curr) return null;
         const updated = u.find((item) => item.email === curr.email || item.id === curr.id);
@@ -521,7 +636,7 @@ export default function App() {
     newSocket.on('channels:update', (list: KovioChannel[]) => setChannels(list));
 
     newSocket.on('user:signin_toast', (u: UserSession) => {
-      if (isContactBlocked(u.id)) return;
+      if (isContactBlocked(u.id, u.email)) return;
       playMsnSound('login');
       setToastUser(u);
       setTimeout(() => setToastUser(null), 4000);
@@ -598,8 +713,8 @@ export default function App() {
       }
     });
 
-    newSocket.on('chat:message', async (msg: ChatMessage & { senderPublicKey?: string }) => {
-      if (isContactBlocked(msg.fromId)) return;
+    newSocket.on('chat:message', async (msg: ChatMessage & { senderPublicKey?: string; fromEmail?: string }) => {
+      if (isContactBlocked(msg.fromId, msg.fromEmail)) return;
       playMsnSound('message');
       if (msg.senderPublicKey) {
         peerKeysRef.current[msg.fromId] = msg.senderPublicKey;
@@ -609,8 +724,8 @@ export default function App() {
       const plainText = msg.text ? await decryptMessageE2EE(msg.text, privKey, peerPub) : msg.text;
       setMessages((p) => ({ ...p, [msg.fromId]: [...(p[msg.fromId] || []), { ...msg, text: plainText }] }));
 
-      const senderObj = usersRef.current.find((u) => u.id === msg.fromId);
-      const chatKey = senderObj?.email || msg.fromId;
+      const senderObj = usersRef.current.find((u) => u.id === msg.fromId || (msg.fromEmail && u.email === msg.fromEmail));
+      const chatKey = senderObj?.email || msg.fromEmail || msg.fromId;
       const isViewingThisChat =
         document.visibilityState === 'visible' && activeTargetIdRef.current === msg.fromId;
 
@@ -725,13 +840,13 @@ export default function App() {
       });
     });
 
-    newSocket.on('chat:typing', (d: { fromId?: string; senderName: string; isTyping: boolean }) => {
-      if (d.fromId && isContactBlocked(d.fromId)) return;
+    newSocket.on('chat:typing', (d: { fromId?: string; fromEmail?: string; senderName: string; isTyping: boolean }) => {
+      if (d.fromId && isContactBlocked(d.fromId, d.fromEmail)) return;
       setTypingUser(d.isTyping ? d.senderName : null);
     });
 
-    newSocket.on('chat:nudge', (d: { fromId: string; senderName: string }) => {
-      if (isContactBlocked(d.fromId)) return;
+    newSocket.on('chat:nudge', (d: { fromId: string; fromEmail?: string; senderName: string }) => {
+      if (isContactBlocked(d.fromId, d.fromEmail)) return;
       playMsnSound('nudge');
       setIsNudging(true);
       setTimeout(() => setIsNudging(false), 650);
@@ -740,8 +855,8 @@ export default function App() {
         [d.fromId]: [...(p[d.fromId] || []), { fromId: d.fromId, senderName: d.senderName, text: `⚡ ¡${d.senderName} acaba de enviar un zumbido!`, timestamp: '', isSystem: true }]
       }));
 
-      const senderObj = usersRef.current.find((u) => u.id === d.fromId);
-      const chatKey = senderObj?.email || d.fromId;
+      const senderObj = usersRef.current.find((u) => u.id === d.fromId || (d.fromEmail && u.email === d.fromEmail));
+      const chatKey = senderObj?.email || d.fromEmail || d.fromId;
       const isViewingThisChat =
         document.visibilityState === 'visible' && activeTargetIdRef.current === d.fromId;
       if (!isViewingThisChat) {
@@ -750,8 +865,8 @@ export default function App() {
       }
     });
 
-    newSocket.on('chat:wink', (d: { fromId: string; senderName: string; winkEmoji: string; winkName: string }) => {
-      if (isContactBlocked(d.fromId)) return;
+    newSocket.on('chat:wink', (d: { fromId: string; fromEmail?: string; senderName: string; winkEmoji: string; winkName: string }) => {
+      if (isContactBlocked(d.fromId, d.fromEmail)) return;
       playMsnSound('wink');
       setActiveWink({ emoji: d.winkEmoji, name: d.winkName, sender: d.senderName });
       setTimeout(() => setActiveWink(null), 2600);
@@ -761,12 +876,12 @@ export default function App() {
       }));
     });
 
-    newSocket.on('game:invite', (d: { fromId: string; senderName: string; gameType: 'tictactoe' | 'checkers' }) => {
-      if (isContactBlocked(d.fromId)) return;
+    newSocket.on('game:invite', (d: { fromId: string; fromEmail?: string; senderName: string; gameType: 'tictactoe' | 'checkers' }) => {
+      if (isContactBlocked(d.fromId, d.fromEmail)) return;
       playMsnSound('wink');
       setGameInvite(d);
       setUsers((currUsers) => {
-        const inviter = currUsers.find((u) => u.id === d.fromId);
+        const inviter = currUsers.find((u) => u.id === d.fromId || (d.fromEmail && u.email === d.fromEmail));
         if (inviter) handleSelectContact(inviter, newSocket);
         return currUsers;
       });
@@ -777,31 +892,39 @@ export default function App() {
       setActiveGame(d);
     });
 
-    newSocket.on('call:offer', (d: { fromId: string; senderName: string; offer: RTCSessionDescriptionInit; withVideo: boolean }) => {
-      if (isContactBlocked(d.fromId)) return;
+    // Llamada entrante: dispara pantalla grande estilo WhatsApp + notificación nativa + vibración
+    newSocket.on('call:offer', (d: { fromId: string; fromEmail?: string; senderName: string; senderAvatar?: string; offer: RTCSessionDescriptionInit; withVideo: boolean }) => {
+      if (isContactBlocked(d.fromId, d.fromEmail)) return;
       playMsnSound('call');
-      setIncomingCall(d);
+      const callerObj = usersRef.current.find((u) => u.id === d.fromId || (d.fromEmail && u.email === d.fromEmail));
+      setIncomingCall({
+        ...d,
+        fromEmail: d.fromEmail || callerObj?.email,
+        senderAvatar: d.senderAvatar || callerObj?.avatar || d.senderName
+      });
       triggerSystemNotification(
         d.senderName,
         d.withVideo ? '📹 Videollamada entrante en Kovio+...' : '📞 Llamada de voz entrante en Kovio+...',
         true,
         totalBadgeRef.current + 1
       );
-      setUsers((currUsers) => {
-        const caller = currUsers.find((u) => u.id === d.fromId);
-        if (caller) handleSelectContact(caller, newSocket);
-        return currUsers;
-      });
     });
 
-    newSocket.on('call:end', (d: { fromId?: string }) => {
+    // Cierre de llamada desde el otro extremo o por desconexión
+    newSocket.on('call:end', (d: { fromId?: string; fromEmail?: string }) => {
       const pending = incomingCallRef.current;
-      if (pending && (!d?.fromId || d.fromId === pending.fromId)) {
-        const callerInfo = usersRef.current.find((u) => u.id === pending.fromId);
+      const matchesPending =
+        pending &&
+        ((d?.fromEmail && pending.fromEmail && d.fromEmail.toLowerCase() === pending.fromEmail.toLowerCase()) ||
+          !d?.fromId ||
+          d.fromId === pending.fromId);
+
+      if (pending && matchesPending) {
+        const callerInfo = usersRef.current.find((u) => u.email === pending.fromEmail || u.id === pending.fromId);
         appendCallLog({
-          contactEmail: callerInfo?.email || pending.fromId,
+          contactEmail: callerInfo?.email || pending.fromEmail || pending.fromId,
           contactName: callerInfo?.username || pending.senderName,
-          contactAvatar: callerInfo?.avatar || pending.senderName,
+          contactAvatar: callerInfo?.avatar || pending.senderAvatar || pending.senderName,
           direction: 'missed',
           withVideo: pending.withVideo
         });
@@ -815,13 +938,19 @@ export default function App() {
       }
 
       setActiveCall((curr) => {
-        if (curr && (!d?.fromId || d.fromId === curr.opponentId)) {
-          return null;
-        }
-        return curr;
+        if (!curr) return null;
+        const matchesActive =
+          (d?.fromEmail && curr.opponentEmail && d.fromEmail.toLowerCase() === curr.opponentEmail.toLowerCase()) ||
+          !d?.fromId ||
+          d.fromId === curr.opponentId;
+        return matchesActive ? null : curr;
       });
     });
 
+    // Si intentamos llamar a alguien que se acaba de desconectar, limpiamos la llamada al instante
+    newSocket.on('call:unavailable', () => {
+      setActiveCall(null);
+    });
     newSocket.on('group:joined', (group: GroupRoom) => {
       playMsnSound('login');
       setGroups((prev) => (prev.some((g) => g.id === group.id) ? prev : [...prev, group]));
@@ -845,6 +974,7 @@ export default function App() {
       newSocket.disconnect();
     };
   }, []);
+
   const handleSelectContact = (contact: UserSession | null, activeSock: Socket | null = socket) => {
     setSelectedContact(contact);
     if (contact) {
@@ -1448,6 +1578,7 @@ export default function App() {
       </div>
     );
   }
+
   const visibleUsers = users.filter((u) => u.email !== currentUser.email && u.id !== socket?.id);
 
   return (
@@ -1646,13 +1777,19 @@ export default function App() {
           });
           setActiveCall({
             opponentId: target.id,
+            opponentEmail: target.email,
             opponentName: target.username,
+            opponentAvatar: target.avatar,
             isCaller: true,
             withVideo: entry.withVideo
           });
         }}
         onStartCall={(withVideo) => {
           if (!selectedContact) return;
+          if (selectedContact.status === 'offline') {
+            alert(`${selectedContact.username} está sin conexión en este momento.`);
+            return;
+          }
           appendCallLog({
             contactEmail: selectedContact.email,
             contactName: selectedContact.username,
@@ -1660,32 +1797,50 @@ export default function App() {
             direction: 'outgoing',
             withVideo
           });
-          setActiveCall({ opponentId: selectedContact.id, opponentName: selectedContact.username, isCaller: true, withVideo });
+          setActiveCall({
+            opponentId: selectedContact.id,
+            opponentEmail: selectedContact.email,
+            opponentName: selectedContact.username,
+            opponentAvatar: selectedContact.avatar,
+            isCaller: true,
+            withVideo
+          });
         }}
         onAcceptCall={() => {
           if (!incomingCall) return;
-          const callerInfo = users.find((u) => u.id === incomingCall.fromId);
+          const callerInfo = users.find((u) => u.email === incomingCall.fromEmail || u.id === incomingCall.fromId);
           appendCallLog({
-            contactEmail: callerInfo?.email || incomingCall.fromId,
+            contactEmail: callerInfo?.email || incomingCall.fromEmail || incomingCall.fromId,
             contactName: callerInfo?.username || incomingCall.senderName,
-            contactAvatar: callerInfo?.avatar || incomingCall.senderName,
+            contactAvatar: callerInfo?.avatar || incomingCall.senderAvatar || incomingCall.senderName,
             direction: 'incoming',
             withVideo: incomingCall.withVideo
           });
-          setActiveCall({ opponentId: incomingCall.fromId, opponentName: incomingCall.senderName, isCaller: false, withVideo: incomingCall.withVideo, offer: incomingCall.offer });
+          setActiveCall({
+            opponentId: callerInfo?.id || incomingCall.fromId,
+            opponentEmail: callerInfo?.email || incomingCall.fromEmail,
+            opponentName: callerInfo?.username || incomingCall.senderName,
+            opponentAvatar: callerInfo?.avatar || incomingCall.senderAvatar,
+            isCaller: false,
+            withVideo: incomingCall.withVideo,
+            offer: incomingCall.offer
+          });
           setIncomingCall(null);
         }}
         onDeclineCall={() => {
           if (incomingCall) {
-            const callerInfo = users.find((u) => u.id === incomingCall.fromId);
+            const callerInfo = users.find((u) => u.email === incomingCall.fromEmail || u.id === incomingCall.fromId);
             appendCallLog({
-              contactEmail: callerInfo?.email || incomingCall.fromId,
+              contactEmail: callerInfo?.email || incomingCall.fromEmail || incomingCall.fromId,
               contactName: callerInfo?.username || incomingCall.senderName,
-              contactAvatar: callerInfo?.avatar || incomingCall.senderName,
+              contactAvatar: callerInfo?.avatar || incomingCall.senderAvatar || incomingCall.senderName,
               direction: 'missed',
               withVideo: incomingCall.withVideo
             });
-            socket?.emit('call:end', { to: incomingCall.fromId });
+            socket?.emit('call:end', {
+              to: incomingCall.fromId,
+              toEmail: incomingCall.fromEmail
+            });
           }
           setIncomingCall(null);
         }}
