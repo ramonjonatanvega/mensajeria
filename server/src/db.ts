@@ -128,11 +128,24 @@ export async function resetUserPasswordInDb(identifier: string, newPassword: str
   return stmt.get(cleanIdentifier) as unknown as DbUser;
 }
 
-export function updateUserInDb(email: string, data: { subnick?: string; nowPlaying?: string; avatar?: string }) {
+export function updateUserInDb(email: string, data: { username?: string; subnick?: string; nowPlaying?: string; avatar?: string }) {
   const cleanEmail = email.trim().toLowerCase();
+  if (data.username !== undefined && data.username.trim()) {
+    db.prepare('UPDATE users SET username = ? WHERE email = ?').run(data.username.trim().slice(0, 32), cleanEmail);
+  }
   if (data.subnick !== undefined) db.prepare('UPDATE users SET subnick = ? WHERE email = ?').run(data.subnick, cleanEmail);
   if (data.nowPlaying !== undefined) db.prepare('UPDATE users SET now_playing = ? WHERE email = ?').run(data.nowPlaying, cleanEmail);
   if (data.avatar !== undefined) db.prepare('UPDATE users SET avatar = ? WHERE email = ?').run(data.avatar, cleanEmail);
+}
+
+/**
+ * Elimina permanentemente la cuenta del usuario, sus mensajes y sus historias de SQLite.
+ */
+export function deleteUserAccountInDb(email: string) {
+  const cleanEmail = email.trim().toLowerCase();
+  db.prepare('DELETE FROM stories WHERE LOWER(user_email) = ?').run(cleanEmail);
+  db.prepare('DELETE FROM messages WHERE LOWER(sender_email) = ? OR LOWER(receiver_email) = ?').run(cleanEmail, cleanEmail);
+  db.prepare('DELETE FROM users WHERE LOWER(email) = ?').run(cleanEmail);
 }
 
 export function saveMessageToDb(data: {

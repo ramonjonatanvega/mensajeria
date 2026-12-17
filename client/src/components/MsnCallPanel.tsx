@@ -16,7 +16,7 @@ interface MsnCallPanelProps {
 
 /**
  * Reproduce un tono suave de llamada saliente ("tuuu... tuuu...") mediante Web Audio API
- * mientras se espera a que el contacto conteste, funcionando sin depender de archivos externos.
+ * mientras se espera a que el contacto conteste.
  */
 function startOutgoingRingbackTone(): () => void {
   let stopped = false;
@@ -98,7 +98,6 @@ export function MsnCallPanel({
   const hasEndedRef = useRef(false);
   const stopRingbackRef = useRef<(() => void) | null>(null);
 
-  // Referencias actualizadas para evitar reiniciar WebRTC si cambia opponentId al reconectar
   const opponentIdRef = useRef(opponentId);
   const opponentEmailRef = useRef(opponentEmail);
 
@@ -107,6 +106,44 @@ export function MsnCallPanel({
   const [isConnected, setIsConnected] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [statusText, setStatusText] = useState(isCaller ? 'Llamando...' : 'Conectando...');
+
+  /**
+   * Libera inmediatamente micrófono, cámara y conexión WebRTC para que el icono rojo
+   * de grabación desaparezca al instante de la pestaña del navegador.
+   */
+  const cleanupHardwareStreams = () => {
+    stopRingbackRef.current?.();
+    stopRingbackRef.current = null;
+
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => {
+        track.enabled = false;
+        track.stop();
+      });
+      streamRef.current = null;
+    }
+
+    if (localVideoRef.current) {
+      localVideoRef.current.pause();
+      localVideoRef.current.srcObject = null;
+    }
+    if (remoteVideoRef.current) {
+      remoteVideoRef.current.pause();
+      remoteVideoRef.current.srcObject = null;
+    }
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.pause();
+      remoteAudioRef.current.srcObject = null;
+    }
+
+    if (pcRef.current) {
+      pcRef.current.getSenders().forEach((s) => s.track?.stop());
+      if (pcRef.current.signalingState !== 'closed') {
+        pcRef.current.close();
+      }
+      pcRef.current = null;
+    }
+  };
 
   useEffect(() => {
     onEndCallRef.current = onEndCall;
@@ -117,7 +154,6 @@ export function MsnCallPanel({
     opponentEmailRef.current = opponentEmail;
   }, [opponentId, opponentEmail]);
 
-  // Temporizador en vivo una vez establecida la llamada
   useEffect(() => {
     if (!isConnected) return;
     const timer = window.setInterval(() => {
@@ -129,7 +165,6 @@ export function MsnCallPanel({
     if (!socket) return;
     hasEndedRef.current = false;
 
-    // Si somos quien inicia la llamada, reproducimos el tono de espera ("tuuu... tuuu...")
     if (isCaller) {
       stopRingbackRef.current = startOutgoingRingbackTone();
     }
@@ -188,7 +223,7 @@ export function MsnCallPanel({
       } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
         if (!hasEndedRef.current) {
           hasEndedRef.current = true;
-          stopRingbackRef.current?.();
+          cleanupHardwareStreams();
           onEndCallRef.current();
         }
       }
@@ -228,6 +263,10 @@ export function MsnCallPanel({
           video: withVideo ? { facingMode: 'user' } : false
         };
         const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        if (hasEndedRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
         streamRef.current = stream;
         if (localVideoRef.current) {
           localVideoRef.current.srcObject = stream;
@@ -237,6 +276,10 @@ export function MsnCallPanel({
       } catch {
         try {
           const audioOnlyStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          if (hasEndedRef.current) {
+            audioOnlyStream.getTracks().forEach((t) => t.stop());
+            return;
+          }
           streamRef.current = audioOnlyStream;
           audioOnlyStream.getTracks().forEach((track) => pc.addTrack(track, audioOnlyStream));
           if (withVideo) pc.addTransceiver('video', { direction: 'recvonly' });
@@ -323,43 +366,22 @@ export function MsnCallPanel({
       if (!isMatchingPeer(data?.fromId, data?.fromEmail)) return;
       if (!hasEndedRef.current) {
         hasEndedRef.current = true;
-        stopRingbackRef.current?.();
+        cleanupHardwareStreams();
         onEndCallRef.current();
       }
-    };
-
-    const handleUnavailable = (data?: { toEmail?: string; reason?: string }) => {
-      if (data?.toEmail && opponentEmailRef.current && data.toEmail.toLowerCase() !== opponentEmailRef.current.toLowerCase()) {
-        return;
-      }
-      setStatusText(data?.reason || 'Sin conexión');
-      stopRingbackRef.current?.();
-      window.setTimeout(() => {
-        if (!hasEndedRef.current) {
-          hasEndedRef.current = true;
-          onEndCallRef.current();
-        }
-      }, 1400);
     };
 
     socket.on('call:answer', handleAnswer);
     socket.on('call:ice', handleCandidate);
     socket.on('call:end', handleRemoteEnd);
-    socket.on('call:unavailable', handleUnavailable);
 
     startMedia();
     return () => {
       hasEndedRef.current = true;
-      stopRingbackRef.current?.();
       socket.off('call:answer', handleAnswer);
       socket.off('call:ice', handleCandidate);
       socket.off('call:end', handleRemoteEnd);
-      socket.off('call:unavailable', handleUnavailable);
-      streamRef.current?.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-      if (pc.signalingState !== 'closed') {
-        pc.close();
-      }
+      cleanupHardwareStreams();
     };
   }, [socket, isCaller, withVideo]);
 
@@ -380,7 +402,7 @@ export function MsnCallPanel({
   const hangUp = () => {
     if (!hasEndedRef.current) {
       hasEndedRef.current = true;
-      stopRingbackRef.current?.();
+      cleanupHardwareStreams();
       socket?.emit('call:end', {
         to: opponentIdRef.current,
         toEmail: opponentEmailRef.current
@@ -393,10 +415,8 @@ export function MsnCallPanel({
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col justify-between bg-gradient-to-b from-[#07192c] via-[#0c2d48] to-[#081b2e] text-white p-6 select-none overflow-hidden">
-      {/* Reproductor de audio dedicado para que siempre suene en llamadas de voz y videollamadas */}
       <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
 
-      {/* Vídeo remoto a pantalla completa cuando es videollamada */}
       {withVideo && (
         <video
           ref={remoteVideoRef}
@@ -406,7 +426,6 @@ export function MsnCallPanel({
         />
       )}
 
-      {/* Capa suave superior e inferior para legibilidad sobre el vídeo */}
       <div className={`relative z-10 flex flex-col items-center pt-4 text-center ${withVideo ? 'bg-gradient-to-b from-black/65 via-black/25 to-transparent -mx-6 -mt-6 px-6 pt-8 pb-6' : ''}`}>
         <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/10 border border-white/20 text-[11px] font-bold text-sky-200 mb-4 backdrop-blur-md">
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
@@ -422,7 +441,6 @@ export function MsnCallPanel({
         </p>
       </div>
 
-      {/* Centro: Avatar grande estilo WhatsApp con ondas animadas (en llamada de voz o mientras conecta) */}
       {(!withVideo || !isConnected) && (
         <div className="relative z-10 my-auto flex flex-col items-center justify-center">
           <div className="relative flex items-center justify-center">
@@ -449,7 +467,6 @@ export function MsnCallPanel({
         </div>
       )}
 
-      {/* Vista previa flotante de cámara local en videollamada */}
       {withVideo && (
         <video
           ref={localVideoRef}
@@ -460,7 +477,6 @@ export function MsnCallPanel({
         />
       )}
 
-      {/* Barra inferior de controles grandes estilo WhatsApp */}
       <div className="relative z-10 pb-4 flex flex-col items-center">
         <div className="flex items-center justify-center gap-5 sm:gap-7 px-6 py-4 rounded-full bg-white/12 backdrop-blur-xl border border-white/20 shadow-2xl">
           <button

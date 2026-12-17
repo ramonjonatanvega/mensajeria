@@ -1,6 +1,7 @@
 package com.kovio.messenger
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -16,6 +17,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.ContactsContract
 import android.provider.Settings
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.core.app.ActivityCompat
@@ -25,8 +27,8 @@ import org.json.JSONArray
 
 class MainActivity : TauriActivity() {
   companion object {
-    const val MSG_CHANNEL_ID = "kovio_messages_channel_v2"
-    const val CALL_CHANNEL_ID = "kovio_calls_channel_v2"
+    const val MSG_CHANNEL_ID = "kovio_messages_channel_v3"
+    const val CALL_CHANNEL_ID = "kovio_calls_channel_v3"
     const val BADGE_NOTIF_ID = 8001
     const val CALL_NOTIF_ID = 8002
   }
@@ -34,7 +36,21 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
 
-    // Solicita permisos necesarios en tiempo de ejecución (micrófono, cámara, contactos y notificaciones)
+    // Permite mostrar la actividad encima de la pantalla de bloqueo cuando entra una llamada
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+      setShowWhenLocked(true)
+      setTurnScreenOn(true)
+      val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+      km.requestDismissKeyguard(this, null)
+    } else {
+      @Suppress("DEPRECATION")
+      window.addFlags(
+        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+          WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+          WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+      )
+    }
+
     val permissions = mutableListOf(
       Manifest.permission.RECORD_AUDIO,
       Manifest.permission.CAMERA,
@@ -55,12 +71,9 @@ class MainActivity : TauriActivity() {
 
     createNotificationChannels()
     startKeepAliveService()
+    requestIgnoreBatteryOptimizationsIfNeeded()
   }
 
-  /**
-   * Al volver a abrir la actividad desde una notificación de llamada o mensaje,
-   * limpia automáticamente la notificación de llamada entrante.
-   */
   override fun onResume() {
     super.onResume()
     try {
@@ -70,16 +83,16 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  /**
-   * Registra los puentes JavaScript en el WebView para que React pueda leer contactos
-   * y lanzar notificaciones nativas, tonos de llamada y globos (badges) en el icono.
-   */
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     webView.addJavascriptInterface(ContactsBridge(), "KovioContacts")
     webView.addJavascriptInterface(NativeNotificationsBridge(), "KovioNative")
   }
 
+  /**
+   * Pide exclusión de optimización de batería en Android/Xiaomi para que el servicio
+   * KovioKeepAliveService siga recibiendo mensajes y llamadas con la pantalla apagada.
+   */
   private fun requestIgnoreBatteryOptimizationsIfNeeded() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
       try {
@@ -95,9 +108,6 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  /**
-   * Arranca el servicio en primer plano para mantener activo Socket.IO en Android.
-   */
   private fun startKeepAliveService() {
     try {
       val serviceIntent = Intent(this, KovioKeepAliveService::class.java)
@@ -111,8 +121,8 @@ class MainActivity : TauriActivity() {
   }
 
   /**
-   * Crea los canales de notificación de alta prioridad (Android 8+) con sonido,
-   * vibración y soporte de globo numérico en el icono de la aplicación.
+   * Crea los canales de notificación de alta prioridad (IMPORTANCE_HIGH) para que
+   * aparezcan en la cortina superior del móvil y activen el globo rojo en el icono.
    */
   private fun createNotificationChannels() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -134,6 +144,7 @@ class MainActivity : TauriActivity() {
         vibrationPattern = longArrayOf(0, 220, 120, 220)
         setSound(msgSoundUri, msgAudioAttrs)
         setShowBadge(true)
+        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
       }
 
       val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
@@ -152,6 +163,7 @@ class MainActivity : TauriActivity() {
         vibrationPattern = longArrayOf(0, 600, 350, 600, 350, 600)
         setSound(ringtoneUri, callAudioAttrs)
         setShowBadge(true)
+        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
       }
 
       nm.createNotificationChannel(msgChannel)
@@ -160,7 +172,27 @@ class MainActivity : TauriActivity() {
   }
 
   /**
-   * Aplica el contador numérico en lanzadores Xiaomi / MIUI / HyperOS.
+   * Enciende brevemente la pantalla del móvil cuando entra una llamada o mensaje urgente.
+   */
+  private fun wakeUpScreenIfNeeded() {
+    try {
+      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+      if (!pm.isInteractive) {
+        @Suppress("DEPRECATION")
+        val wl = pm.newWakeLock(
+          PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+            PowerManager.ACQUIRE_CAUSES_WAKEUP or
+            PowerManager.ON_AFTER_RELEASE,
+          "KovioMessenger::IncomingAlertWakeLock"
+        )
+        wl.acquire(6000L)
+      }
+    } catch (_: Exception) {
+    }
+  }
+
+  /**
+   * Aplica el número de mensajes pendientes en MIUI / HyperOS (Xiaomi).
    */
   private fun applyMiuiBadge(notification: Notification, count: Int) {
     try {
@@ -172,8 +204,7 @@ class MainActivity : TauriActivity() {
     }
   }
   /**
-   * Envía broadcasts estándar y específicos de Xiaomi/MIUI para actualizar el globo numérico
-   * sobre el icono de Kovio+ en la pantalla de inicio.
+   * Envía broadcasts de conteo a lanzadores Android / MIUI / HyperOS / Samsung / Huawei.
    */
   private fun applyLauncherBadgeCount(count: Int) {
     val safeCount = count.coerceAtLeast(0)
@@ -195,8 +226,9 @@ class MainActivity : TauriActivity() {
   }
 
   /**
-   * Puente JavaScript expuesto como `window.KovioNative` para notificaciones nativas,
-   * alertas de llamada a pantalla completa y contadores de icono.
+   * Puente JavaScript expuesto como `window.KovioNative`.
+   * - updateBadge(totalCount): actualiza el globo rojo en el icono de la app (incluyendo Xiaomi/Android 8+).
+   * - showNotification(...): publica la notificación en la cortina del móvil, enciende pantalla y suma el globo.
    */
   inner class NativeNotificationsBridge {
     @JavascriptInterface
@@ -208,7 +240,43 @@ class MainActivity : TauriActivity() {
       if (safeCount == 0) {
         nm.cancel(BADGE_NOTIF_ID)
         nm.cancel(CALL_NOTIF_ID)
+        return
       }
+
+      // En Android 8+ / Xiaomi HyperOS / MIUI, el lanzador requiere una notificación activa
+      // con .setNumber(safeCount) para dibujar el globo rojo con el número sobre el icono.
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+      ) {
+        return
+      }
+
+      val openIntent = Intent(this@MainActivity, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+      }
+      val pendingIntent = PendingIntent.getActivity(
+        this@MainActivity,
+        101,
+        openIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+      )
+
+      val summaryNotif = NotificationCompat.Builder(this@MainActivity, MSG_CHANNEL_ID)
+        .setSmallIcon(R.mipmap.ic_launcher)
+        .setContentTitle("Kovio+ Messenger")
+        .setContentText("Tienes $safeCount notificación(es) pendiente(s)")
+        .setNumber(safeCount)
+        .setOnlyAlertOnce(true)
+        .setSilent(true)
+        .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
+        .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+        .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+        .setAutoCancel(true)
+        .setContentIntent(pendingIntent)
+        .build()
+
+      applyMiuiBadge(summaryNotif, safeCount)
+      nm.notify(BADGE_NOTIF_ID, summaryNotif)
     }
 
     @JavascriptInterface
@@ -224,6 +292,7 @@ class MainActivity : TauriActivity() {
     fun showNotification(title: String, body: String, isCall: Boolean, totalBadge: Int) {
       val safeCount = totalBadge.coerceAtLeast(1)
       applyLauncherBadgeCount(safeCount)
+      wakeUpScreenIfNeeded()
 
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
         ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -248,15 +317,16 @@ class MainActivity : TauriActivity() {
         .setSmallIcon(R.mipmap.ic_launcher)
         .setContentTitle(title)
         .setContentText(body)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(body))
         .setNumber(safeCount)
         .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
         .setPriority(NotificationCompat.PRIORITY_MAX)
         .setDefaults(NotificationCompat.DEFAULT_ALL)
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
         .setCategory(if (isCall) NotificationCompat.CATEGORY_CALL else NotificationCompat.CATEGORY_MESSAGE)
         .setAutoCancel(true)
         .setContentIntent(pendingIntent)
 
-      // Si es una llamada entrante, activa FullScreenIntent y vibración continua estilo WhatsApp
       if (isCall) {
         builder
           .setOngoing(true)
@@ -272,13 +342,17 @@ class MainActivity : TauriActivity() {
 
       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
       nm.notify(notifId, notification)
+
+      // Si es una llamada entrante, trae la actividad al frente para mostrar el deslizador estilo WhatsApp
+      if (isCall) {
+        try {
+          startActivity(openIntent)
+        } catch (_: Exception) {
+        }
+      }
     }
   }
 
-  /**
-   * Puente JavaScript expuesto como `window.KovioContacts` para leer los teléfonos
-   * de la agenda nativa del dispositivo Android.
-   */
   inner class ContactsBridge {
     @JavascriptInterface
     fun getPhoneNumbers(): String {

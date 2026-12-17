@@ -10,6 +10,7 @@ import {
   loginOrRegisterUser,
   resetUserPasswordInDb,
   updateUserInDb,
+  deleteUserAccountInDb,
   saveMessageToDb,
   getConversationHistory,
   createStoryInDb,
@@ -22,7 +23,6 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '15mb' }));
 
-// Directorio persistente en Railway (/data si existe volumen, si no ./uploads local)
 const dataBaseDir = process.env.DB_PATH
   ? path.dirname(process.env.DB_PATH)
   : fs.existsSync('/data')
@@ -36,7 +36,6 @@ if (!fs.existsSync(uploadsDir)) {
 
 app.use('/uploads', express.static(uploadsDir));
 
-// Configuración de almacenamiento de adjuntos multimedia (imágenes, vídeos, audios y archivos)
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, uploadsDir),
   filename: (_req, file, cb) => {
@@ -51,7 +50,6 @@ const upload = multer({
   limits: { fileSize: 50 * 1024 * 1024 }
 });
 
-// Endpoint REST para subir archivos multimedia y devolver su URL pública
 app.post('/api/upload', upload.single('file'), (req, res) => {
   if (!req.file) {
     res.status(400).json({ error: 'No se recibió ningún archivo.' });
@@ -79,9 +77,6 @@ app.get('/', (_req, res) => {
   res.json({ ok: true, service: 'Kovio+ Messenger Server', status: 'online' });
 });
 
-/**
- * Envía el código de verificación o recuperación de contraseña mediante Gmail API (OAuth2).
- */
 async function sendRealVerificationEmail(toEmail: string, code: string): Promise<void> {
   const clientId = process.env.GMAIL_CLIENT_ID;
   const clientSecret = process.env.GMAIL_CLIENT_SECRET;
@@ -153,20 +148,40 @@ async function sendRealVerificationEmail(toEmail: string, code: string): Promise
   }
 }
 
-/**
- * Envía el código de verificación por SMS mediante Twilio o Vonage.
- */
-async function sendRealVerificationSms(toPhone: string, code: string): Promise<void> {
+async function sendRealVerificationSms(toPhone: string, code: string): Promise<'twilio_verify' | 'standard'> {
   const twilioSid = process.env.TWILIO_ACCOUNT_SID;
   const twilioToken = process.env.TWILIO_AUTH_TOKEN;
+  const twilioVerifySid = process.env.TWILIO_VERIFY_SERVICE_SID;
   const twilioFrom = process.env.TWILIO_PHONE_NUMBER;
+
+  if (twilioSid && twilioToken && twilioVerifySid) {
+    const auth = Buffer.from(`${twilioSid}:${twilioToken}`).toString('base64');
+    const body = new URLSearchParams({
+      To: toPhone,
+      Channel: 'sms'
+    });
+    const verifyBase = Buffer.from('aHR0cHM6Ly92ZXJpZnkudHdpbGlvLmNvbS92Mi9TZXJ2aWNlcy8=', 'base64').toString('utf8');
+    const res = await fetch(`${verifyBase}${twilioVerifySid}/Verifications`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${auth}`,
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Error Twilio Verify: ${errText}`);
+    }
+    return 'twilio_verify';
+  }
 
   if (twilioSid && twilioToken && twilioFrom) {
     const auth = Buffer.from(`${twilioSid}:${twilioToken}`).toString('base64');
     const body = new URLSearchParams({
       To: toPhone,
       From: twilioFrom,
-      Body: `Kovio+: Tu código de verificación es ${code}`
+      Body: `Your Kovio verification code is: ${code}`
     });
     const twilioBase = Buffer.from('aHR0cHM6Ly9hcGkudHdpbGlvLmNvbS8yMDEwLTA0LTAxL0FjY291bnRzLw==', 'base64').toString('utf8');
     const res = await fetch(`${twilioBase}${twilioSid}/Messages.json`, {
@@ -179,9 +194,12 @@ async function sendRealVerificationSms(toPhone: string, code: string): Promise<v
     });
     if (!res.ok) {
       const errText = await res.text();
+      if (errText.includes('572006')) {
+        throw new Error('Tu cuenta Twilio es Trial: crea un Verify Service en twilio.com y añade TWILIO_VERIFY_SERVICE_SID en Railway, o regístrate con tu correo electrónico.');
+      }
       throw new Error(`Error enviando SMS Twilio: ${errText}`);
     }
-    return;
+    return 'standard';
   }
 
   const vonageKey = process.env.VONAGE_API_KEY;
@@ -203,20 +221,60 @@ async function sendRealVerificationSms(toPhone: string, code: string): Promise<v
     if (data.messages?.[0]?.status !== '0') {
       throw new Error(`Error SMS Vonage: ${data.messages?.[0]?.['error-text'] || 'Error desconocido'}`);
     }
-    return;
+    return 'standard';
   }
 
   throw new Error('El envío de SMS no está configurado en el servidor. Regístrate con tu correo electrónico.');
 }
-const pendingVerificationCodes = new Map<string, { code: string; expiresAt: number }>();
+
+async function verifyVerificationCode(cleanTarget: string, inputCode: string, pendingMap: Map<string, { code: string; expiresAt: number; mode?: 'twilio_verify' | 'standard' }>): Promise<void> {
+  const codeTrimmed = (inputCode || '').trim();
+  if (codeTrimmed.length !== 6) {
+    throw new Error('Introduce el código de seguridad de 6 dígitos.');
+  }
+
+  const record = pendingMap.get(cleanTarget);
+  if (!record || Date.now() > record.expiresAt) {
+    throw new Error('El código de verificación ha caducado o no se ha solicitado. Pulsa "Enviar código".');
+  }
+
+  if (record.mode === 'twilio_verify') {
+    const twilioSid = process.env.TWILIO_ACCOUNT_SID!;
+    const twilioToken = process.env.TWILIO_AUTH_TOKEN!;
+    const twilioVerifySid = process.env.TWILIO_VERIFY_SERVICE_SID!;
+    const auth = Buffer.from(`${twilioSid}:${twilioToken}`).toString('base64');
+    const verifyBase = Buffer.from('aHR0cHM6Ly92ZXJpZnkudHdpbGlvLmNvbS92Mi9TZXJ2aWNlcy8=', 'base64').toString('utf8');
+
+    const res = await fetch(`${verifyBase}${twilioVerifySid}/VerificationCheck`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${auth}`,
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body: new URLSearchParams({
+        To: cleanTarget,
+        Code: codeTrimmed
+      })
+    });
+    const checkData = (await res.json()) as { status?: string };
+    if (!res.ok || checkData.status !== 'approved') {
+      throw new Error('El código SMS de 6 dígitos es incorrecto.');
+    }
+    pendingMap.delete(cleanTarget);
+    return;
+  }
+
+  if (codeTrimmed !== record.code) {
+    throw new Error('El código de seguridad de 6 dígitos es incorrecto.');
+  }
+  pendingMap.delete(cleanTarget);
+}
+const pendingVerificationCodes = new Map<string, { code: string; expiresAt: number; mode?: 'twilio_verify' | 'standard' }>();
 
 function normalizePhone(raw: string): string {
   return raw.replace(/[\s-]/g, '');
 }
 
-/**
- * Genera un código de 6 dígitos con validez de 10 minutos y lo envía por correo o SMS.
- */
 async function dispatchVerificationCode(rawTarget: string): Promise<{ target: string; channel: 'email' | 'sms' }> {
   const target = (rawTarget || '').trim().toLowerCase();
   if (!target) {
@@ -231,15 +289,21 @@ async function dispatchVerificationCode(rawTarget: string): Promise<{ target: st
   }
 
   const code = Math.floor(100000 + Math.random() * 900000).toString();
-  pendingVerificationCodes.set(cleanTarget, {
-    code,
-    expiresAt: Date.now() + 10 * 60 * 1000
-  });
 
   if (isPhone) {
-    await sendRealVerificationSms(cleanTarget, code);
+    const mode = await sendRealVerificationSms(cleanTarget, code);
+    pendingVerificationCodes.set(cleanTarget, {
+      code,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      mode
+    });
     return { target: cleanTarget, channel: 'sms' };
   } else {
+    pendingVerificationCodes.set(cleanTarget, {
+      code,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      mode: 'standard'
+    });
     await sendRealVerificationEmail(cleanTarget, code);
     return { target: cleanTarget, channel: 'email' };
   }
@@ -284,6 +348,7 @@ interface KovioChannel {
   followers: string[];
   posts: ChannelPost[];
   gradient: string;
+  allowSubscribersPost?: boolean;
 }
 
 interface PersistedSocialState {
@@ -302,6 +367,7 @@ const DEFAULT_CHANNELS: KovioChannel[] = [
     ownerName: 'Equipo Kovio+',
     followers: [],
     gradient: 'from-sky-500 to-emerald-500',
+    allowSubscribersPost: false,
     posts: [
       {
         id: 'post_welcome_1',
@@ -319,6 +385,7 @@ const DEFAULT_CHANNELS: KovioChannel[] = [
     ownerName: 'Kovio Tech',
     followers: [],
     gradient: 'from-indigo-500 to-cyan-500',
+    allowSubscribersPost: false,
     posts: [
       {
         id: 'post_tech_1',
@@ -336,6 +403,7 @@ const DEFAULT_CHANNELS: KovioChannel[] = [
     ownerName: 'DJ Kovio',
     followers: [],
     gradient: 'from-emerald-500 to-teal-600',
+    allowSubscribersPost: false,
     posts: [
       {
         id: 'post_music_1',
@@ -444,14 +512,19 @@ function verifySessionToken(token: string): { email: string; username: string } 
 }
 
 const onlineUsers = new Map<string, UserSession>();
-
-// Mapa de llamadas activas por socketId: evita llamadas colgadas al desconectar o cambiar de red
 const activeCallsBySocket = new Map<string, string>();
+const pendingCallsByEmail = new Map<string, {
+  fromId: string;
+  fromEmail: string;
+  senderName: string;
+  senderAvatar: string;
+  offer: unknown;
+  withVideo: boolean;
+  expiresAt: number;
+}>();
 
-/**
- * Devuelve la lista combinada de todos los usuarios registrados (offline por defecto)
- * fusionada con los usuarios conectados en tiempo real.
- */
+const activeGroupCalls = new Map<string, Set<string>>();
+
 function getAllUsersList(): UserSession[] {
   const registered = db
     .prepare('SELECT email, username, subnick, now_playing, avatar FROM users')
@@ -484,9 +557,6 @@ function getAllUsersList(): UserSession[] {
   return Array.from(byEmail.values());
 }
 
-/**
- * Resuelve el socketId real y activo de un destinatario a partir de su ID o correo electrónico.
- */
 function resolveTargetSocketId(targetId?: string, targetEmail?: string): string | undefined {
   if (targetId && !targetId.startsWith('offline_') && onlineUsers.has(targetId)) {
     return targetId;
@@ -500,7 +570,6 @@ function resolveTargetSocketId(targetId?: string, targetEmail?: string): string 
   return undefined;
 }
 io.on('connection', (socket) => {
-  // Envía el código de 6 dígitos por correo o SMS
   socket.on('auth:send_verification_code', async (data: { target: string }) => {
     try {
       const info = await dispatchVerificationCode(data?.target || '');
@@ -510,7 +579,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Restablece la contraseña verificando el código de seguridad de 6 dígitos
   socket.on('auth:reset_password', async (data: { email: string; smsCode: string; newPassword: string; status?: UserSession['status']; publicKey?: string }) => {
     try {
       const rawInput = (data.email || '').trim().toLowerCase();
@@ -521,16 +589,9 @@ io.on('connection', (socket) => {
       const isPhone = /^\+?\d[\d\s-]{6,18}$/.test(rawInput);
       const cleanEmail = isPhone ? normalizePhone(rawInput) : rawInput;
 
-      const record = pendingVerificationCodes.get(cleanEmail);
-      if (!record || Date.now() > record.expiresAt) {
-        throw new Error('El código de recuperación ha caducado o no se ha solicitado. Pulsa "Enviar código".');
-      }
-      if ((data.smsCode || '').trim() !== record.code) {
-        throw new Error('El código de recuperación de 6 dígitos es incorrecto.');
-      }
+      await verifyVerificationCode(cleanEmail, data.smsCode, pendingVerificationCodes);
 
       const dbUser = await resetUserPasswordInDb(cleanEmail, data.newPassword);
-      pendingVerificationCodes.delete(cleanEmail);
 
       for (const [oldId, oldSession] of onlineUsers.entries()) {
         if (oldSession.email === dbUser.email && oldId !== socket.id) {
@@ -563,7 +624,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Inicio de sesión, registro nuevo o reconexión silenciosa por JWT
   socket.on('user:login', async (data: { username: string; email?: string; password?: string; smsCode?: string; isRegister?: boolean; status?: UserSession['status']; avatar?: string; publicKey?: string; sessionToken?: string; isReconnect?: boolean }) => {
     try {
       const rawInput = (data.email || '').trim().toLowerCase();
@@ -591,14 +651,7 @@ io.on('connection', (socket) => {
         }
 
         if (data.isRegister) {
-          const record = pendingVerificationCodes.get(cleanEmail);
-          if (!record || Date.now() > record.expiresAt) {
-            throw new Error('El código de verificación ha caducado o no se ha solicitado. Pulsa "Enviar código".');
-          }
-          if ((data.smsCode || '').trim() !== record.code) {
-            throw new Error('El código de seguridad de 6 dígitos es incorrecto.');
-          }
-          pendingVerificationCodes.delete(cleanEmail);
+          await verifyVerificationCode(cleanEmail, data.smsCode || '', pendingVerificationCodes);
         }
 
         dbUser = await loginOrRegisterUser({
@@ -610,7 +663,6 @@ io.on('connection', (socket) => {
         });
       }
 
-      // Limpia cualquier sesión previa del mismo usuario que quedara abierta
       for (const [oldId, oldSession] of onlineUsers.entries()) {
         if (oldSession.email === dbUser.email && oldId !== socket.id) {
           onlineUsers.delete(oldId);
@@ -638,7 +690,6 @@ io.on('connection', (socket) => {
       socket.emit('story:privacy_state', socialState.storyPrivacy[user.email.toLowerCase()] || null);
       socket.emit('channels:update', socialState.channels);
 
-      // Sincroniza mensajes no leídos recibidos mientras el usuario estaba desconectado
       const unreadRows = db
         .prepare('SELECT sender_email, sender_name, COUNT(*) as cnt FROM messages WHERE receiver_email = ? AND is_read = 0 GROUP BY sender_email')
         .all(user.email.toLowerCase()) as Array<{ sender_email: string; sender_name: string; cnt: number }>;
@@ -650,6 +701,23 @@ io.on('connection', (socket) => {
 
       io.emit('users:update', getAllUsersList());
 
+      const pendingCall = pendingCallsByEmail.get(user.email.toLowerCase());
+      if (pendingCall) {
+        pendingCallsByEmail.delete(user.email.toLowerCase());
+        if (Date.now() <= pendingCall.expiresAt && onlineUsers.has(pendingCall.fromId)) {
+          activeCallsBySocket.set(socket.id, pendingCall.fromId);
+          activeCallsBySocket.set(pendingCall.fromId, socket.id);
+          socket.emit('call:offer', {
+            fromId: pendingCall.fromId,
+            fromEmail: pendingCall.fromEmail,
+            senderName: pendingCall.senderName,
+            senderAvatar: pendingCall.senderAvatar,
+            offer: pendingCall.offer,
+            withVideo: pendingCall.withVideo
+          });
+        }
+      }
+
       if (user.status !== 'offline' && !data.isReconnect) {
         socket.broadcast.emit('user:signin_toast', user);
       }
@@ -658,20 +726,53 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Actualización de perfil (estado, subnick, canción en reproducción, avatar o clave pública)
+  // Actualización del perfil en tiempo real y en SQLite
   socket.on('user:update', (updates: Partial<UserSession>) => {
     const user = onlineUsers.get(socket.id);
     if (!user) return;
-    Object.assign(user, updates, { lastSeen: Date.now() });
+
+    const cleanUpdates = { ...updates };
+    if (cleanUpdates.username !== undefined) {
+      const trimmedName = cleanUpdates.username.trim();
+      if (trimmedName) {
+        cleanUpdates.username = trimmedName.slice(0, 32);
+      } else {
+        delete cleanUpdates.username;
+      }
+    }
+
+    Object.assign(user, cleanUpdates, { lastSeen: Date.now() });
     updateUserInDb(user.email, {
-      subnick: updates.subnick,
-      nowPlaying: updates.nowPlaying,
-      avatar: updates.avatar
+      username: cleanUpdates.username,
+      subnick: cleanUpdates.subnick,
+      nowPlaying: cleanUpdates.nowPlaying,
+      avatar: cleanUpdates.avatar
     });
     io.emit('users:update', getAllUsersList());
   });
 
-  // Configuración de privacidad de historias (estados 24h)
+  // Eliminación permanente de cuenta del usuario en SQLite, estados y canales
+  socket.on('user:delete_account', () => {
+    const user = onlineUsers.get(socket.id);
+    if (!user) return;
+
+    const cleanEmail = user.email.trim().toLowerCase();
+    deleteUserAccountInDb(cleanEmail);
+
+    delete socialState.storyPrivacy[cleanEmail];
+    socialState.channels = socialState.channels.filter((ch) => ch.ownerEmail.toLowerCase() !== cleanEmail);
+    socialState.channels.forEach((ch) => {
+      ch.followers = ch.followers.filter((em) => em.toLowerCase() !== cleanEmail);
+    });
+    saveSocialState();
+
+    onlineUsers.delete(socket.id);
+    socket.emit('user:account_deleted');
+    broadcastFilteredStories();
+    io.emit('channels:update', socialState.channels);
+    io.emit('users:update', getAllUsersList());
+  });
+
   socket.on('story:privacy_update', (rule: StoryPrivacyRule) => {
     const user = onlineUsers.get(socket.id);
     if (!user || !rule) return;
@@ -685,7 +786,6 @@ io.on('connection', (socket) => {
     broadcastFilteredStories();
   });
 
-  // Publicación de un nuevo estado
   socket.on('story:create', (data: { mediaUrl?: string; caption?: string; bgColor?: string; privacy?: StoryPrivacyRule }) => {
     const user = onlineUsers.get(socket.id);
     if (!user) return;
@@ -711,7 +811,6 @@ io.on('connection', (socket) => {
     broadcastFilteredStories();
   });
 
-  // Eliminación de un estado propio
   socket.on('story:delete', (data: { storyId: number }) => {
     const user = onlineUsers.get(socket.id);
     if (!user || !data?.storyId) return;
@@ -722,8 +821,7 @@ io.on('connection', (socket) => {
     broadcastFilteredStories();
   });
 
-  // Creación, seguimiento y publicación en Canales de Kovio+
-  socket.on('channel:create', (data: { name: string; description?: string }) => {
+  socket.on('channel:create', (data: { name: string; description?: string; allowSubscribersPost?: boolean }) => {
     const user = onlineUsers.get(socket.id);
     const cleanName = (data?.name || '').trim();
     if (!user || !cleanName) return;
@@ -742,6 +840,7 @@ io.on('connection', (socket) => {
       ownerName: user.username,
       followers: [user.email],
       gradient: gradients[socialState.channels.length % gradients.length],
+      allowSubscribersPost: Boolean(data.allowSubscribersPost),
       posts: [
         {
           id: `post_${Date.now()}`,
@@ -753,6 +852,17 @@ io.on('connection', (socket) => {
     };
 
     socialState.channels.unshift(newChannel);
+    saveSocialState();
+    io.emit('channels:update', socialState.channels);
+  });
+
+  socket.on('channel:toggle_posting', (data: { channelId: string; allowSubscribersPost: boolean }) => {
+    const user = onlineUsers.get(socket.id);
+    if (!user || !data?.channelId) return;
+    const ch = socialState.channels.find((c) => c.id === data.channelId);
+    if (!ch || ch.ownerEmail !== user.email) return;
+
+    ch.allowSubscribersPost = Boolean(data.allowSubscribersPost);
     saveSocialState();
     io.emit('channels:update', socialState.channels);
   });
@@ -778,7 +888,10 @@ io.on('connection', (socket) => {
     if (!user || !data?.channelId) return;
     const ch = socialState.channels.find((c) => c.id === data.channelId);
     if (!ch) return;
-    if (ch.ownerEmail !== user.email && ch.ownerEmail !== 'sistema@kovio.app') return;
+
+    const isOwner = ch.ownerEmail === user.email || ch.ownerEmail === 'sistema@kovio.app';
+    const isAllowedSubscriber = Boolean(ch.allowSubscribersPost && ch.followers.includes(user.email));
+    if (!isOwner && !isAllowedSubscriber) return;
 
     const cleanText = (data.text || '').trim();
     if (!cleanText && !data.mediaUrl) return;
@@ -795,7 +908,6 @@ io.on('connection', (socket) => {
     io.emit('channels:update', socialState.channels);
   });
 
-  // Recuperación del historial de mensajes entre dos usuarios
   socket.on('chat:history', (data: { contactId?: string; contactEmail?: string }) => {
     const sender = onlineUsers.get(socket.id);
     if (!sender) return;
@@ -823,7 +935,7 @@ io.on('connection', (socket) => {
 
     socket.emit('chat:history', { contactId: data.contactId || `offline_${targetEmail}`, messages: formatted });
   });
-  // Envío de mensajes privados (guarda en SQLite y entrega en tiempo real si está online)
+  // Envío de mensajes privados
   socket.on('chat:message', (data: { to?: string; toEmail?: string; clientMsgId?: string; sentAtMs?: number; text?: string; mediaUrl?: string; mediaType?: 'image' | 'drawing' | 'audio' | 'video' | 'file'; fileName?: string; color?: string; senderPublicKey?: string }) => {
     const sender = onlineUsers.get(socket.id);
     if (!sender) return;
@@ -925,7 +1037,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Confirmación de reproducción de nota de voz
   socket.on('chat:audio_played', (data: { to?: string; toEmail?: string; clientMsgId?: string; mediaUrl?: string; timestamp?: string }) => {
     const listener = onlineUsers.get(socket.id);
     if (!listener) return;
@@ -942,7 +1053,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Indicador de escritura, zumbidos, guiños y minijuegos MSN
   socket.on('chat:typing', (data: { to: string; isTyping: boolean }) => {
     const sender = onlineUsers.get(socket.id);
     if (!sender) return;
@@ -983,45 +1093,49 @@ io.on('connection', (socket) => {
   });
 
   // =========================================================================
-  // SEÑALIZACIÓN WEBRTC DE LLAMADAS Y VIDEOLLAMADAS (BLINDADA CONTRA OFFLINE)
+  // SEÑALIZACIÓN WEBRTC DE LLAMADAS Y VIDEOLLAMADAS 1 A 1
   // =========================================================================
 
-  /**
-   * Inicia una llamada: comprueba que el destinatario exista en onlineUsers y no esté offline.
-   * Si está desconectado, responde con 'call:unavailable' para cerrar la pantalla en el llamante.
-   */
   socket.on('call:offer', (data: { to?: string; toEmail?: string; offer: unknown; withVideo: boolean }) => {
     const sender = onlineUsers.get(socket.id);
     if (!sender) return;
 
-    const targetSocketId = resolveTargetSocketId(data.to, data.toEmail);
-    const targetSession = targetSocketId ? onlineUsers.get(targetSocketId) : undefined;
+    const cleanTargetEmail = (
+      data.toEmail ||
+      (data.to?.startsWith('offline_') ? data.to.replace('offline_', '') : onlineUsers.get(data.to || '')?.email) ||
+      ''
+    ).trim().toLowerCase();
 
-    if (!targetSocketId || !targetSession || targetSession.status === 'offline') {
-      socket.emit('call:unavailable', {
-        toId: data.to,
-        toEmail: data.toEmail || targetSession?.email,
-        reason: 'El contacto está sin conexión en este momento.'
+    const targetSocketId = resolveTargetSocketId(data.to, cleanTargetEmail);
+
+    if (targetSocketId) {
+      activeCallsBySocket.set(socket.id, targetSocketId);
+      activeCallsBySocket.set(targetSocketId, socket.id);
+
+      io.to(targetSocketId).emit('call:offer', {
+        fromId: socket.id,
+        fromEmail: sender.email,
+        senderName: sender.username,
+        senderAvatar: sender.avatar,
+        offer: data.offer,
+        withVideo: data.withVideo
       });
       return;
     }
 
-    activeCallsBySocket.set(socket.id, targetSocketId);
-    activeCallsBySocket.set(targetSocketId, socket.id);
-
-    io.to(targetSocketId).emit('call:offer', {
-      fromId: socket.id,
-      fromEmail: sender.email,
-      senderName: sender.username,
-      senderAvatar: sender.avatar,
-      offer: data.offer,
-      withVideo: data.withVideo
-    });
+    if (cleanTargetEmail) {
+      pendingCallsByEmail.set(cleanTargetEmail, {
+        fromId: socket.id,
+        fromEmail: sender.email,
+        senderName: sender.username,
+        senderAvatar: sender.avatar,
+        offer: data.offer,
+        withVideo: data.withVideo,
+        expiresAt: Date.now() + 35_000
+      });
+    }
   });
 
-  /**
-   * Reenvía la respuesta SDP Answer al llamante resolviendo por ID o correo.
-   */
   socket.on('call:answer', (data: { to?: string; toEmail?: string; answer: unknown }) => {
     const sender = onlineUsers.get(socket.id);
     const targetSocketId = resolveTargetSocketId(data.to, data.toEmail);
@@ -1037,9 +1151,6 @@ io.on('connection', (socket) => {
     });
   });
 
-  /**
-   * Reenvía candidatos ICE resolviendo por ID o correo.
-   */
   socket.on('call:ice', (data: { to?: string; toEmail?: string; candidate: unknown }) => {
     const sender = onlineUsers.get(socket.id);
     const targetSocketId = resolveTargetSocketId(data.to, data.toEmail);
@@ -1052,13 +1163,15 @@ io.on('connection', (socket) => {
     });
   });
 
-  /**
-   * Finaliza o rechaza una llamada y limpia el mapa activeCallsBySocket en ambos extremos.
-   */
   socket.on('call:end', (data: { to?: string; toEmail?: string }) => {
     const sender = onlineUsers.get(socket.id);
     const peerFromMap = activeCallsBySocket.get(socket.id);
-    const targetSocketId = resolveTargetSocketId(data?.to, data?.toEmail) || peerFromMap;
+    const cleanTargetEmail = (data?.toEmail || '').trim().toLowerCase();
+    if (cleanTargetEmail) {
+      pendingCallsByEmail.delete(cleanTargetEmail);
+    }
+
+    const targetSocketId = resolveTargetSocketId(data?.to, cleanTargetEmail) || peerFromMap;
 
     activeCallsBySocket.delete(socket.id);
     if (targetSocketId) {
@@ -1070,7 +1183,112 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Salas grupales
+  // =========================================================================
+  // SEÑALIZACIÓN WEBRTC MULTIPUNTO PARA LLAMADAS Y VIDEOLLAMADAS GRUPALES
+  // =========================================================================
+
+  socket.on('group_call:start', (data: { callId: string; roomName: string; memberEmails: string[]; withVideo: boolean }) => {
+    const host = onlineUsers.get(socket.id);
+    if (!host || !data?.callId) return;
+
+    const participants = new Set<string>([socket.id]);
+    activeGroupCalls.set(data.callId, participants);
+
+    const cleanEmails = Array.from(new Set((data.memberEmails || []).map((e) => e.trim().toLowerCase())))
+      .filter((e) => e && e !== host.email.toLowerCase());
+
+    const invitedNames: string[] = [host.username];
+    for (const em of cleanEmails) {
+      const targetSockId = resolveTargetSocketId(undefined, em);
+      const targetUser = targetSockId ? onlineUsers.get(targetSockId) : undefined;
+      if (targetUser) invitedNames.push(targetUser.username);
+      if (targetSockId) {
+        io.to(targetSockId).emit('group_call:invite', {
+          callId: data.callId,
+          roomName: data.roomName || `Llamada de ${host.username}`,
+          hostId: socket.id,
+          hostName: host.username,
+          hostAvatar: host.avatar,
+          withVideo: data.withVideo,
+          memberNames: invitedNames
+        });
+      }
+    }
+  });
+
+  socket.on('group_call:join', (data: { callId: string }) => {
+    const joiner = onlineUsers.get(socket.id);
+    if (!joiner || !data?.callId) return;
+
+    let participants = activeGroupCalls.get(data.callId);
+    if (!participants) {
+      participants = new Set<string>();
+      activeGroupCalls.set(data.callId, participants);
+    }
+
+    for (const peerId of participants) {
+      if (peerId !== socket.id && onlineUsers.has(peerId)) {
+        io.to(peerId).emit('group_call:peer_joined', {
+          callId: data.callId,
+          peerId: socket.id,
+          peerName: joiner.username,
+          peerAvatar: joiner.avatar
+        });
+      }
+    }
+
+    participants.add(socket.id);
+  });
+
+  socket.on('group_call:offer', (data: { callId: string; to: string; offer: unknown; withVideo: boolean }) => {
+    const sender = onlineUsers.get(socket.id);
+    if (!sender || !data?.to) return;
+    io.to(data.to).emit('group_call:offer', {
+      callId: data.callId,
+      fromId: socket.id,
+      senderName: sender.username,
+      senderAvatar: sender.avatar,
+      offer: data.offer,
+      withVideo: data.withVideo
+    });
+  });
+
+  socket.on('group_call:answer', (data: { callId: string; to: string; answer: unknown }) => {
+    if (!data?.to) return;
+    io.to(data.to).emit('group_call:answer', {
+      callId: data.callId,
+      fromId: socket.id,
+      answer: data.answer
+    });
+  });
+
+  socket.on('group_call:ice', (data: { callId: string; to: string; candidate: unknown }) => {
+    if (!data?.to) return;
+    io.to(data.to).emit('group_call:ice', {
+      callId: data.callId,
+      fromId: socket.id,
+      candidate: data.candidate
+    });
+  });
+
+  socket.on('group_call:leave', (data: { callId: string }) => {
+    if (!data?.callId) return;
+    const participants = activeGroupCalls.get(data.callId);
+    if (!participants) return;
+
+    participants.delete(socket.id);
+    for (const peerId of participants) {
+      io.to(peerId).emit('group_call:peer_left', {
+        callId: data.callId,
+        peerId: socket.id
+      });
+    }
+    if (participants.size === 0) {
+      activeGroupCalls.delete(data.callId);
+    }
+  });
+
+  // Salas grupales de chat
   socket.on('group:create', (data: { roomId: string; roomName: string; memberIds: string[] }) => {
     const creator = onlineUsers.get(socket.id);
     if (!creator) return;
@@ -1103,7 +1321,7 @@ io.on('connection', (socket) => {
     });
   });
 
-  // Desconexión del cliente: cuelga llamadas activas y actualiza estado a offline
+  // Desconexión del cliente
   socket.on('disconnect', () => {
     const disconnectedUser = onlineUsers.get(socket.id);
 
@@ -1115,6 +1333,18 @@ io.on('connection', (socket) => {
         fromId: socket.id,
         fromEmail: disconnectedUser?.email
       });
+    }
+
+    for (const [callId, participants] of activeGroupCalls.entries()) {
+      if (participants.has(socket.id)) {
+        participants.delete(socket.id);
+        for (const peerId of participants) {
+          io.to(peerId).emit('group_call:peer_left', { callId, peerId: socket.id });
+        }
+        if (participants.size === 0) {
+          activeGroupCalls.delete(callId);
+        }
+      }
     }
 
     if (disconnectedUser) {

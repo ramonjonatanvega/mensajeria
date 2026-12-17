@@ -7,6 +7,7 @@ import { MsnStatusGem } from './MsnBuddiesLogo';
 import { KovioLogo } from './KovioLogo';
 import { CreateGroupModal } from './CreateGroupModal';
 import { MsnCallPanel } from './MsnCallPanel';
+import { GroupCallPanel } from './GroupCallPanel';
 import { MsnWinkOverlay } from './MsnWinkOverlay';
 import { WhatsappEmojiText } from './WhatsappEmojiText';
 import { MsnStoriesBar, SegmentedStoryRing, type MsnStory } from './MsnStoriesBar';
@@ -16,7 +17,7 @@ import {
   Palette, List, Mail, Pencil, X, Ban, UserCheck, Mic, Check, CheckCheck,
   PhoneIncoming, PhoneOutgoing, PhoneMissed, Trash2, Lock, Sparkles,
   Plus, Users, UserX, Heart, Radio, Image as ImageIcon, MoreVertical,
-  PhoneCall, PhoneOff, ShieldCheck
+  PhoneCall, PhoneOff, ShieldCheck, ChevronsRight, ChevronsLeft, Settings, AlertTriangle
 } from 'lucide-react';
 
 declare global {
@@ -78,6 +79,7 @@ export interface KovioChannel {
   followers: string[];
   posts: ChannelPost[];
   gradient: string;
+  allowSubscribersPost?: boolean;
 }
 
 export interface ChatMessage {
@@ -158,7 +160,8 @@ interface ChatPanelProps {
   onCreateStory: (data: { mediaUrl?: string; caption?: string; bgColor?: string }) => void;
   onDeleteStory: (storyId: number) => void;
   channels: KovioChannel[];
-  onCreateChannel: (name: string, description: string) => void;
+  onCreateChannel: (name: string, description: string, allowSubscribersPost: boolean) => void;
+  onToggleChannelPosting: (channelId: string, allowSubscribersPost: boolean) => void;
   onFollowChannel: (channelId: string) => void;
   onPostChannel: (channelId: string, text?: string, mediaUrl?: string) => void;
   selectedContact: UserSession | null;
@@ -200,6 +203,24 @@ interface ChatPanelProps {
     withVideo: boolean;
     offer?: RTCSessionDescriptionInit | null;
   } | null;
+  incomingGroupCall: {
+    callId: string;
+    roomName: string;
+    hostId: string;
+    hostName: string;
+    hostAvatar: string;
+    withVideo: boolean;
+    memberNames: string[];
+  } | null;
+  activeGroupCall: {
+    callId: string;
+    roomName: string;
+    withVideo: boolean;
+  } | null;
+  onStartGroupCall: (roomName: string, memberEmails: string[], withVideo: boolean) => void;
+  onAcceptGroupCall: () => void;
+  onDeclineGroupCall: () => void;
+  onEndGroupCall: () => void;
   callHistory: CallLogEntry[];
   onClearCallHistory: () => void;
   onCallFromHistory: (entry: CallLogEntry) => void;
@@ -212,6 +233,105 @@ interface ChatPanelProps {
   isNudging: boolean;
   activeWink: { emoji: string; name: string; sender: string } | null;
   toastUser: UserSession | null;
+}
+
+function IncomingCallSlideAction({
+  variant,
+  withVideo,
+  onTrigger
+}: {
+  variant: 'accept' | 'decline';
+  withVideo: boolean;
+  onTrigger: () => void;
+}) {
+  const [dragX, setDragX] = useState(0);
+  const [dragging, setDragging] = useState(false);
+  const startXRef = useRef(0);
+  const triggeredRef = useRef(false);
+
+  const isAccept = variant === 'accept';
+  const maxTravel = 155;
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    startXRef.current = e.clientX;
+    triggeredRef.current = false;
+    setDragging(true);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragging || triggeredRef.current) return;
+    const rawDelta = e.clientX - startXRef.current;
+
+    if (isAccept) {
+      const clamped = Math.max(0, Math.min(maxTravel, rawDelta));
+      setDragX(clamped);
+      if (clamped >= maxTravel * 0.78) {
+        triggeredRef.current = true;
+        setDragging(false);
+        onTrigger();
+      }
+    } else {
+      const clamped = Math.min(0, Math.max(-maxTravel, rawDelta));
+      setDragX(clamped);
+      if (Math.abs(clamped) >= maxTravel * 0.78) {
+        triggeredRef.current = true;
+        setDragging(false);
+        onTrigger();
+      }
+    }
+  };
+
+  const handlePointerUp = () => {
+    if (!dragging) return;
+    setDragging(false);
+    if (!triggeredRef.current) {
+      setDragX(0);
+    }
+  };
+
+  return (
+    <div
+      className={`relative w-64 sm:w-72 h-16 rounded-full border backdrop-blur-xl flex items-center px-1.5 select-none touch-none shadow-xl overflow-hidden ${
+        isAccept
+          ? 'bg-emerald-950/55 border-emerald-400/40'
+          : 'bg-red-950/55 border-red-400/40'
+      }`}
+    >
+      <div
+        className={`w-full flex items-center justify-center gap-1.5 text-xs font-extrabold tracking-wide pointer-events-none transition-opacity ${
+          isAccept ? 'pl-10 text-emerald-200' : 'pr-10 text-red-200'
+        }`}
+        style={{ opacity: Math.max(0.15, 1 - Math.abs(dragX) / (maxTravel * 0.75)) }}
+      >
+        {!isAccept && <ChevronsLeft className="w-4 h-4 animate-pulse text-red-400" />}
+        <span>{isAccept ? 'Desliza para contestar' : 'Desliza para rechazar'}</span>
+        {isAccept && <ChevronsRight className="w-4 h-4 animate-pulse text-emerald-400" />}
+      </div>
+
+      <div
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        style={{
+          transform: `translateX(${dragX}px)`,
+          transition: dragging ? 'none' : 'transform 0.25s cubic-bezier(0.22, 1, 0.36, 1)'
+        }}
+        className={`absolute top-1.5 ${isAccept ? 'left-1.5' : 'right-1.5'} w-13 h-13 rounded-full flex items-center justify-center text-white cursor-grab active:cursor-grabbing shadow-lg ${
+          isAccept
+            ? 'bg-[#22c55e] shadow-[0_0_20px_rgba(34,197,94,0.8)]'
+            : 'bg-red-600 shadow-[0_0_20px_rgba(239,68,68,0.8)]'
+        }`}
+      >
+        {isAccept ? (
+          withVideo ? <Video className="w-6 h-6" /> : <PhoneCall className="w-6 h-6" />
+        ) : (
+          <PhoneOff className="w-6 h-6" />
+        )}
+      </div>
+    </div>
+  );
 }
 
 function KovioAudioBubble({
@@ -308,7 +428,7 @@ function KovioBotAvatar({ name, className }: { name: string; className: string }
   const gradId = `botGrad_${isGreen ? 'G' : 'B'}_${name.replace(/\W/g, '') || 'default'}`;
 
   return (
-    <div className={`${className} rounded-lg bg-gradient-to-b from-[#e0f4ff] to-[#bae6fd] flex items-center justify-center overflow-hidden border border-white shadow-inner`}>
+    <div className={`${className} rounded-full bg-gradient-to-b from-[#e0f4ff] to-[#bae6fd] flex items-center justify-center overflow-hidden border border-white shadow-inner`}>
       <svg viewBox="0 0 100 100" className="w-full h-full">
         <defs>
           <radialGradient id={gradId} cx="35%" cy="25%" r="75%">
@@ -336,17 +456,33 @@ export function ChatPanel(props: ChatPanelProps) {
     socket, currentUser, otherUsers,
     unreadByChat = {}, unseenMissedCallsCount = 0, onClearUnseenMissedCalls,
     stories, storyPrivacy, onUpdateStoryPrivacy, onCreateStory, onDeleteStory,
-    channels, onCreateChannel, onFollowChannel, onPostChannel,
+    channels, onCreateChannel, onToggleChannelPosting, onFollowChannel, onPostChannel,
     selectedContact, setSelectedContact, groups, selectedGroup, setSelectedGroup,
     onCreateGroup, onDeleteGroup, messages, inputText, setInputText,
     onUpdateProfile, onSendMessage, onEditMessage, onDeleteMessage, onSendNudge, onSendWink, onInviteGame,
     activeGame, onCloseGame, gameInvite, onAcceptGame, onDeclineGame,
-    incomingCall, activeCall, callHistory, onClearCallHistory, onCallFromHistory,
+    incomingCall, activeCall,
+    incomingGroupCall, activeGroupCall, onStartGroupCall, onAcceptGroupCall, onDeclineGroupCall, onEndGroupCall,
+    callHistory, onClearCallHistory, onCallFromHistory,
     onStartCall, onAcceptCall, onDeclineCall,
     onEndCall, onTyping, typingUser, isNudging, activeWink, toastUser
   } = props;
 
   const [sidebarTab, setSidebarTab] = useState<'chats' | 'updates' | 'calls'>('chats');
+
+  const [isEditingName, setIsEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState(currentUser.username);
+  const [isEditingBubbleNote, setIsEditingBubbleNote] = useState(false);
+
+  // Modal de Cuenta, Privacidad y Eliminación Permanente de Cuenta
+  const [showAccountModal, setShowAccountModal] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
+
+  const [showGroupCallModal, setShowGroupCallModal] = useState(false);
+  const [groupCallTitle, setGroupCallTitle] = useState('');
+  const [groupCallWithVideo, setGroupCallWithVideo] = useState(false);
+  const [selectedCallEmails, setSelectedCallEmails] = useState<string[]>([]);
 
   const [externalCreatorMode, setExternalCreatorMode] = useState<'text' | 'image' | null>(null);
   const [externalViewEmail, setExternalViewEmail] = useState<string | null>(null);
@@ -359,6 +495,7 @@ export function ChatPanel(props: ChatPanelProps) {
   const [showCreateChannelModal, setShowCreateChannelModal] = useState(false);
   const [newChannelName, setNewChannelName] = useState('');
   const [newChannelDesc, setNewChannelDesc] = useState('');
+  const [newChannelAllowPosts, setNewChannelAllowPosts] = useState(false);
   const [channelPostText, setChannelPostText] = useState('');
   const channelPhotoInputRef = useRef<HTMLInputElement>(null);
 
@@ -368,6 +505,10 @@ export function ChatPanel(props: ChatPanelProps) {
     text: string;
     sentAtMs?: number;
   } | null>(null);
+
+  useEffect(() => {
+    setNameDraft(currentUser.username);
+  }, [currentUser.username]);
 
   const selectedChannel = useMemo(
     () => channels.find((c) => c.id === selectedChannelId) || null,
@@ -477,7 +618,7 @@ export function ChatPanel(props: ChatPanelProps) {
 
   const renderAvatar = (user: { username: string; avatar: string }, sizeClass: string) =>
     user.avatar?.startsWith('data:image') || user.avatar?.startsWith('http') ? (
-      <img src={user.avatar} alt={user.username} className={`${sizeClass} rounded-md object-cover`} />
+      <img src={user.avatar} alt={user.username} className={`${sizeClass} rounded-full object-cover`} />
     ) : (
       <KovioBotAvatar name={user.username} className={sizeClass} />
     );
@@ -499,12 +640,40 @@ export function ChatPanel(props: ChatPanelProps) {
     });
   }, [otherUsers, savedContacts, phoneBookNumbers, messages]);
 
+  /**
+   * Búsqueda estricta de contactos por privacidad:
+   * 1) Si el usuario YA está en tu agenda (móvil/PC o historial guardado), lo encuentra por nombre, correo o teléfono.
+   * 2) Si NO está en tu agenda, SOLO aparece si introduces su correo electrónico exacto o su teléfono exacto.
+   */
   const filteredUsers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return agendaUsers;
-    return otherUsers.filter(
-      (u) => u.username.toLowerCase().includes(q) || u.email.toLowerCase().includes(q)
-    );
+
+    const queryDigits = q.replace(/\D/g, '');
+    const agendaEmails = new Set(agendaUsers.map((u) => u.email.toLowerCase()));
+
+    return otherUsers.filter((u) => {
+      const userEmail = u.email.toLowerCase();
+      const isInAgenda = agendaEmails.has(userEmail);
+
+      if (isInAgenda) {
+        return (
+          u.username.toLowerCase().includes(q) ||
+          userEmail.includes(q) ||
+          (queryDigits.length >= 4 && userEmail.replace(/\D/g, '').includes(queryDigits))
+        );
+      }
+
+      // Contacto externo: solo permitir encontrarlo por correo electrónico exacto o teléfono exacto
+      const exactEmailMatch = q.includes('@') && userEmail === q;
+      const userDigits = userEmail.replace(/\D/g, '');
+      const exactPhoneMatch =
+        queryDigits.length >= 7 &&
+        userDigits.length >= 7 &&
+        (userDigits === queryDigits || userDigits.slice(-9) === queryDigits.slice(-9));
+
+      return exactEmailMatch || exactPhoneMatch;
+    });
   }, [searchQuery, agendaUsers, otherUsers]);
 
   const filteredCalls = useMemo(() => {
@@ -545,6 +714,16 @@ export function ChatPanel(props: ChatPanelProps) {
       otherUsers.some((u) => u.id === incomingCall.fromId && blockedUsers.includes(u.email))
     : false;
 
+  const commitNameChange = () => {
+    const clean = nameDraft.trim();
+    if (clean && clean !== currentUser.username) {
+      onUpdateProfile({ username: clean });
+    } else {
+      setNameDraft(currentUser.username);
+    }
+    setIsEditingName(false);
+  };
+
   return (
     <div className={`w-full h-full min-h-0 flex-1 flex flex-col md:flex-row p-1 md:p-3 gap-2 md:gap-3 max-w-6xl mx-auto overflow-hidden ${isNudging ? 'animate-nudge' : ''}`}>
       <style>{`
@@ -558,12 +737,9 @@ export function ChatPanel(props: ChatPanelProps) {
         }
       `}</style>
 
-      {/* =====================================================================
-          PANTALLA COMPLETA DE LLAMADA ENTRANTE ESTILO WHATSAPP + KOVIO+
-          (Visible encima de toda la aplicación aunque estés en otro chat o lista)
-         ===================================================================== */}
+      {/* PANTALLA COMPLETA DE LLAMADA ENTRANTE 1 A 1 CON DESLIZADOR TÁCTIL */}
       {incomingCall && !isIncomingBlocked && (
-        <div className="fixed inset-0 z-50 flex flex-col justify-between bg-gradient-to-b from-[#06182c] via-[#0b3354] to-[#08243b] text-white p-6 select-none animate-fade-in">
+        <div className="fixed inset-0 z-50 flex flex-col justify-between bg-gradient-to-b from-[#06182c] via-[#0b3354] to-[#08243b] text-white p-6 select-none">
           <div className="flex flex-col items-center pt-6 text-center">
             <div className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-white/12 border border-white/20 text-xs font-bold text-sky-200 mb-4 backdrop-blur-md">
               <ShieldCheck className="w-4 h-4 text-emerald-400" />
@@ -578,7 +754,6 @@ export function ChatPanel(props: ChatPanelProps) {
             </p>
           </div>
 
-          {/* Avatar grande pulsante en el centro */}
           <div className="my-auto flex flex-col items-center justify-center">
             <div className="relative flex items-center justify-center">
               <span className="absolute w-48 h-48 rounded-full bg-emerald-400/20 animate-ping" />
@@ -592,42 +767,69 @@ export function ChatPanel(props: ChatPanelProps) {
             </div>
           </div>
 
-          {/* Botones grandes de Rechazar y Contestar estilo WhatsApp */}
-          <div className="pb-8 flex items-center justify-center gap-14 sm:gap-20">
-            <div className="flex flex-col items-center gap-2">
-              <button
-                type="button"
-                onClick={onDeclineCall}
-                title="Rechazar llamada"
-                className="w-16 h-16 sm:w-18 sm:h-18 rounded-full bg-red-600 hover:bg-red-500 active:scale-95 text-white flex items-center justify-center shadow-[0_0_25px_rgba(239,68,68,0.65)] transition cursor-pointer"
-              >
-                <PhoneOff className="w-7 h-7" />
-              </button>
-              <span className="text-xs font-bold text-red-200">Rechazar</span>
-            </div>
-
-            <div className="flex flex-col items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  if (incomingCall.fromEmail) saveContactToBook(incomingCall.fromEmail);
-                  onAcceptCall();
-                }}
-                title="Contestar llamada"
-                className="w-16 h-16 sm:w-18 sm:h-18 rounded-full bg-[#22c55e] hover:bg-emerald-400 active:scale-95 text-white flex items-center justify-center shadow-[0_0_28px_rgba(34,197,94,0.75)] animate-bounce transition cursor-pointer"
-              >
-                {incomingCall.withVideo ? <Video className="w-7 h-7" /> : <PhoneCall className="w-7 h-7" />}
-              </button>
-              <span className="text-xs font-bold text-emerald-200">Contestar</span>
-            </div>
+          <div className="pb-6 flex flex-col items-center gap-3.5">
+            <IncomingCallSlideAction
+              variant="accept"
+              withVideo={incomingCall.withVideo}
+              onTrigger={() => {
+                if (incomingCall.fromEmail) saveContactToBook(incomingCall.fromEmail);
+                onAcceptCall();
+              }}
+            />
+            <IncomingCallSlideAction
+              variant="decline"
+              withVideo={incomingCall.withVideo}
+              onTrigger={onDeclineCall}
+            />
           </div>
         </div>
       )}
 
-      {/* =====================================================================
-          PANTALLA COMPLETA DE LLAMADA EN CURSO / SALIENTE (MsnCallPanel)
-          (Global para que nunca se cierre si navegas entre chats)
-         ===================================================================== */}
+      {/* PANTALLA COMPLETA DE INVITACIÓN A LLAMADA GRUPAL CON DESLIZADOR */}
+      {incomingGroupCall && (
+        <div className="fixed inset-0 z-50 flex flex-col justify-between bg-gradient-to-b from-[#06182c] via-[#0b3354] to-[#08243b] text-white p-6 select-none">
+          <div className="flex flex-col items-center pt-6 text-center">
+            <div className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-white/12 border border-white/20 text-xs font-bold text-sky-200 mb-4 backdrop-blur-md">
+              <Users className="w-4 h-4 text-emerald-400" />
+              <span>{incomingGroupCall.withVideo ? 'Videollamada grupal entrante' : 'Llamada grupal entrante'}</span>
+            </div>
+
+            <h2 className="text-2xl sm:text-3xl font-black tracking-tight drop-shadow-md">
+              {incomingGroupCall.roomName}
+            </h2>
+            <p className="mt-1.5 text-sm font-bold text-emerald-300 animate-pulse">
+              {incomingGroupCall.hostName} te invita a unirte ({incomingGroupCall.memberNames.join(', ')})
+            </p>
+          </div>
+
+          <div className="my-auto flex flex-col items-center justify-center">
+            <div className="relative flex items-center justify-center">
+              <span className="absolute w-48 h-48 rounded-full bg-emerald-400/20 animate-ping" />
+              <div className="relative w-32 h-32 rounded-full p-1 bg-gradient-to-tr from-[#22c55e] via-white to-[#0ea5e9] shadow-[0_0_40px_rgba(34,197,94,0.5)] overflow-hidden">
+                {renderAvatar(
+                  { username: incomingGroupCall.hostName, avatar: incomingGroupCall.hostAvatar },
+                  'w-full h-full rounded-full'
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="pb-6 flex flex-col items-center gap-3.5">
+            <IncomingCallSlideAction
+              variant="accept"
+              withVideo={incomingGroupCall.withVideo}
+              onTrigger={onAcceptGroupCall}
+            />
+            <IncomingCallSlideAction
+              variant="decline"
+              withVideo={incomingGroupCall.withVideo}
+              onTrigger={onDeclineGroupCall}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* LLAMADA 1 A 1 ACTIVA */}
       {activeCall && (
         <MsnCallPanel
           socket={socket}
@@ -642,19 +844,38 @@ export function ChatPanel(props: ChatPanelProps) {
         />
       )}
 
-      {/* Columna Izquierda: Perfil del usuario, pestañas Chats/Novedades/Llamadas y contenido */}
+      {/* LLAMADA GRUPAL ACTIVA */}
+      {activeGroupCall && (
+        <GroupCallPanel
+          socket={socket}
+          callId={activeGroupCall.callId}
+          roomName={activeGroupCall.roomName}
+          myName={currentUser.username}
+          myAvatar={currentUser.avatar}
+          withVideo={activeGroupCall.withVideo}
+          onEndGroupCall={onEndGroupCall}
+        />
+      )}
+
+      {/* Columna Izquierda */}
       <div className={`${activeTargetId ? 'hidden md:flex' : 'flex flex-1 h-full min-h-0 md:flex-none'} w-full md:w-80 bg-white/95 backdrop-blur-md rounded-2xl md:rounded-xl shadow-xl border border-white/80 flex-col overflow-hidden`}>
-        {/* Cabecera superior con datos del usuario conectado */}
-        <div className={`${sceneTheme} p-3 text-white border-b border-sky-700/40 transition-colors duration-300 shrink-0`}>
-          <div className="flex justify-between items-center mb-2">
-            <span className="font-black text-base flex items-center gap-2 drop-shadow tracking-tight">
-              <div className="w-7 h-7 flex items-center justify-center overflow-hidden rounded-lg bg-white/90 p-0.5 shadow-sm">
-                <div className="scale-[0.22] origin-center">
-                  <KovioLogo isConnected={currentUser.status !== 'offline'} />
-                </div>
-              </div>
-              <span>Kovio<sup className="text-xs text-emerald-200 font-black ml-0.5">+</sup></span>
-            </span>
+        <div className={`${sceneTheme} pt-2.5 pb-2.5 px-3 text-white border-b border-sky-700/40 transition-colors duration-300 shrink-0`}>
+          {/* Fila superior con Ajustes de Cuenta (⚙️) y Cerrar sesión */}
+          <div className="flex justify-between items-center mb-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                setDeleteConfirmText('');
+                setIsDeletingAccount(false);
+                setShowAccountModal(true);
+              }}
+              title="Ajustes de cuenta y seguridad"
+              className="hover:bg-white/20 px-2 py-1 rounded-full cursor-pointer transition inline-flex items-center gap-1 text-[11px] font-bold"
+            >
+              <Settings className="w-3.5 h-3.5" />
+              <span>Cuenta</span>
+            </button>
+
             <button
               type="button"
               onClick={() => {
@@ -662,21 +883,63 @@ export function ChatPanel(props: ChatPanelProps) {
                 window.location.reload();
               }}
               title="Cerrar sesión"
-              className="hover:bg-white/20 p-1 rounded cursor-pointer"
+              className="hover:bg-white/20 p-1 rounded-full cursor-pointer transition"
             >
               <LogOut className="w-4 h-4" />
             </button>
           </div>
 
-          <div className="flex items-center gap-3">
+          {/* Perfil central con GLOBO FLOTANTE DE MENSAJE PERSONAL ENCIMA DE LA FOTO */}
+          <div className="flex flex-col items-center text-center">
+            <div className="relative mb-2 max-w-[240px] z-20">
+              {isEditingBubbleNote ? (
+                <div className="flex items-center gap-1 bg-slate-900/90 text-white px-3 py-1 rounded-full border border-white/30 shadow-lg">
+                  <input
+                    type="text"
+                    autoFocus
+                    maxLength={65}
+                    value={currentUser.subnick}
+                    onChange={(e) => onUpdateProfile({ subnick: e.target.value })}
+                    onBlur={() => setIsEditingBubbleNote(false)}
+                    onKeyDown={(e) => e.key === 'Enter' && setIsEditingBubbleNote(false)}
+                    placeholder="Escribe un mensaje personal..."
+                    className="bg-transparent text-xs text-white placeholder-white/60 focus:outline-none w-44 text-center"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setIsEditingBubbleNote(false)}
+                    className="text-emerald-300 hover:text-white cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setIsEditingBubbleNote(true)}
+                  title="Toca para cambiar tu mensaje personal"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-slate-900/65 hover:bg-slate-900/80 backdrop-blur-md border border-white/25 text-[11px] font-semibold text-white shadow-md cursor-pointer transition max-w-full"
+                >
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+                  <span className="truncate">
+                    {currentUser.subnick?.trim() || 'Dejar un mensaje personal...'}
+                  </span>
+                </button>
+              )}
+              <div className="flex flex-col items-center -mt-0.5 pointer-events-none">
+                <span className="w-2 h-2 rounded-full bg-slate-900/65 border border-white/20" />
+                <span className="w-1.5 h-1.5 rounded-full bg-slate-900/55 mt-0.5" />
+              </div>
+            </div>
+
             <div className="relative">
               <div
                 onClick={() => setShowAvatarMenu((prev) => !prev)}
                 title="Opciones de foto de perfil"
-                className={`relative group p-0.5 rounded-lg border-2 msn-avatar-frame cursor-pointer ${STATUS_COLORS[currentUser.status]}`}
+                className={`relative group p-0.5 rounded-full border-2 cursor-pointer ${STATUS_COLORS[currentUser.status]}`}
               >
-                {renderAvatar(currentUser, 'w-14 h-14')}
-                <div className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 flex items-center justify-center rounded-md transition">
+                {renderAvatar(currentUser, 'w-16 h-16')}
+                <div className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 flex items-center justify-center rounded-full transition">
                   <Pencil className="w-4 h-4 text-white" />
                 </div>
                 <input ref={avatarInputRef} type="file" accept="image/*" onChange={handleAvatarUpload} className="hidden" />
@@ -686,13 +949,13 @@ export function ChatPanel(props: ChatPanelProps) {
                 type="button"
                 onClick={() => setShowAvatarMenu((prev) => !prev)}
                 title="Editar foto de perfil"
-                className="absolute -bottom-1.5 -right-1.5 w-6 h-6 rounded-full bg-white/95 hover:bg-sky-50 text-sky-700 shadow-md border border-sky-200 flex items-center justify-center cursor-pointer transition z-10"
+                className="absolute -bottom-1 -right-1 w-6 h-6 rounded-full bg-white/95 hover:bg-sky-50 text-sky-700 shadow-md border border-sky-200 flex items-center justify-center cursor-pointer transition z-10"
               >
                 <Pencil className="w-3 h-3" />
               </button>
 
               {showAvatarMenu && (
-                <div className="absolute left-0 top-16 w-40 bg-white/95 backdrop-blur-md rounded-xl shadow-xl border border-sky-200 py-1 z-30 text-xs text-slate-700 overflow-hidden">
+                <div className="absolute left-1/2 -translate-x-1/2 top-18 w-40 bg-white/95 backdrop-blur-md rounded-xl shadow-xl border border-sky-200 py-1 z-30 text-xs text-slate-700 overflow-hidden text-left">
                   <button
                     type="button"
                     onClick={() => {
@@ -719,43 +982,94 @@ export function ChatPanel(props: ChatPanelProps) {
               )}
             </div>
 
-            <div className="flex-1 min-w-0">
-              <div className="flex items-center gap-1">
-                <span className="font-bold truncate drop-shadow">{currentUser.username}</span>
-                <select
-                  value={currentUser.status}
-                  onChange={(e) => onUpdateProfile({ status: e.target.value as UserSession['status'] })}
-                  className="text-xs bg-black/30 text-white rounded px-1 border border-white/30"
-                >
-                  <option value="online">Disponible</option>
-                  <option value="busy">Ocupado</option>
-                  <option value="away">Ausente</option>
-                  <option value="offline">Sin conexión</option>
-                </select>
-              </div>
+            <div className="mt-2 flex items-center justify-center gap-1.5 flex-wrap max-w-full px-1">
+              {isEditingName ? (
+                <div className="inline-flex items-center gap-1 bg-white/25 backdrop-blur-xs rounded-full px-2.5 py-0.5 border border-white/50">
+                  <input
+                    type="text"
+                    autoFocus
+                    maxLength={32}
+                    value={nameDraft}
+                    onChange={(e) => setNameDraft(e.target.value)}
+                    onBlur={commitNameChange}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') commitNameChange();
+                      if (e.key === 'Escape') {
+                        setNameDraft(currentUser.username);
+                        setIsEditingName(false);
+                      }
+                    }}
+                    placeholder={currentUser.username}
+                    className="bg-transparent text-sm font-black text-white placeholder-white/70 focus:outline-none w-32 text-center"
+                  />
+                  <button
+                    type="button"
+                    onClick={commitNameChange}
+                    className="text-emerald-200 hover:text-white cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <div className="inline-flex items-center gap-1">
+                  <span className="font-black text-base tracking-tight drop-shadow truncate max-w-[165px]">
+                    {currentUser.username}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNameDraft(currentUser.username);
+                      setIsEditingName(true);
+                    }}
+                    title="Cambiar tu nombre visible"
+                    className="p-1 rounded-full hover:bg-white/20 text-white/90 cursor-pointer transition"
+                  >
+                    <Pencil className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+
+              <select
+                value={currentUser.status}
+                onChange={(e) => onUpdateProfile({ status: e.target.value as UserSession['status'] })}
+                className="text-[11px] font-bold bg-black/25 text-white rounded-full px-2 py-0.5 border border-white/30 cursor-pointer"
+              >
+                <option value="online">Disponible</option>
+                <option value="busy">Ocupado</option>
+                <option value="away">Ausente</option>
+                <option value="offline">Sin conexión</option>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1 mt-1.5 text-[11px] text-white/90 w-full max-w-[250px]">
+              <Music className="w-3 h-3 shrink-0" />
               <input
                 type="text"
-                value={currentUser.subnick}
-                onChange={(e) => onUpdateProfile({ subnick: e.target.value })}
-                placeholder="Mensaje personal..."
-                className="w-full mt-1 text-xs bg-white/20 text-white placeholder-white/75 px-2 py-0.5 rounded focus:bg-white focus:text-gray-800"
+                value={currentUser.nowPlaying}
+                onChange={(e) => onUpdateProfile({ nowPlaying: e.target.value })}
+                placeholder="Lo que estoy escuchando..."
+                className="w-full bg-transparent border-b border-white/30 focus:outline-none text-white placeholder-white/75 text-center"
               />
-              <div className="flex items-center gap-1 mt-1 text-[11px] text-white/90">
-                <Music className="w-3 h-3 shrink-0" />
-                <input
-                  type="text"
-                  value={currentUser.nowPlaying}
-                  onChange={(e) => onUpdateProfile({ nowPlaying: e.target.value })}
-                  placeholder="Lo que estoy escuchando..."
-                  className="w-full bg-transparent border-b border-white/30 focus:outline-none text-white placeholder-white/75"
-                />
-              </div>
             </div>
           </div>
 
           <div className="mt-2.5 pt-1.5 border-t border-white/25 flex items-center gap-2">
             <button type="button" onClick={() => alert(`Bandeja de correo de ${currentUser.email}: 0 mensajes sin leer.`)} title="Correo Kovio+" className="p-1 hover:bg-white/20 rounded cursor-pointer"><Mail className="w-4 h-4" /></button>
             <button type="button" onClick={() => setShowGroupModal(true)} title="Crear Chat Grupal" className="p-1 hover:bg-white/20 rounded cursor-pointer"><UserPlus className="w-4 h-4" /></button>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedCallEmails([]);
+                setGroupCallTitle('');
+                setGroupCallWithVideo(false);
+                setShowGroupCallModal(true);
+              }}
+              title="Iniciar Llamada o Videollamada Grupal"
+              className="p-1 hover:bg-white/20 rounded cursor-pointer flex items-center gap-1 text-[11px] font-bold"
+            >
+              <PhoneCall className="w-4 h-4 text-emerald-200" />
+              <span className="text-[10px]">Grupal</span>
+            </button>
             <button type="button" onClick={cycleTheme} title="Cambiar tema Kovio+" className="p-1 hover:bg-white/20 rounded cursor-pointer"><Palette className="w-4 h-4" /></button>
             <button type="button" onClick={() => setCompactView((v) => !v)} title="Vista compacta / con avatares" className="p-1 hover:bg-white/20 rounded cursor-pointer ml-auto"><List className="w-4 h-4" /></button>
           </div>
@@ -775,7 +1089,6 @@ export function ChatPanel(props: ChatPanelProps) {
           }}
         />
 
-        {/* Selector de 3 pestañas: Chats | Novedades | Llamadas */}
         <div className="grid grid-cols-3 bg-gradient-to-r from-[#e0f2fe] via-[#f0f9ff] to-[#dcfce7] border-b border-sky-200 p-1 gap-1 shrink-0">
           <button
             type="button"
@@ -841,7 +1154,7 @@ export function ChatPanel(props: ChatPanelProps) {
                 ? 'Buscar en el historial de llamadas...'
                 : sidebarTab === 'updates'
                 ? 'Buscar estados o canales...'
-                : 'Buscar contacto por nombre, correo o teléfono...'
+                : 'Buscar en agenda o por correo/teléfono exacto...'
             }
             className="w-full text-xs bg-white px-2 py-1 rounded border border-sky-200 focus:outline-none focus:border-sky-400"
           />
@@ -1002,7 +1315,12 @@ export function ChatPanel(props: ChatPanelProps) {
                 </span>
                 <button
                   type="button"
-                  onClick={() => setShowCreateChannelModal(true)}
+                  onClick={() => {
+                    setNewChannelName('');
+                    setNewChannelDesc('');
+                    setNewChannelAllowPosts(false);
+                    setShowCreateChannelModal(true);
+                  }}
                   className="px-2 py-0.5 rounded-full bg-sky-100 hover:bg-sky-200 text-[#0369a1] text-[10px] font-extrabold flex items-center gap-0.5 cursor-pointer transition"
                 >
                   <Plus className="w-3 h-3" /> Crear canal
@@ -1113,7 +1431,7 @@ export function ChatPanel(props: ChatPanelProps) {
                       key={entry.id}
                       className="flex items-center gap-2.5 p-2 rounded-2xl bg-white/90 hover:bg-sky-50/90 border border-sky-100/90 shadow-2xs transition"
                     >
-                      <div className={`p-0.5 rounded-xl border-2 shrink-0 ${STATUS_COLORS[currentStatus]}`}>
+                      <div className={`p-0.5 rounded-full border-2 shrink-0 ${STATUS_COLORS[currentStatus]}`}>
                         {renderAvatar(
                           { username: entry.contactName, avatar: liveUser?.avatar || entry.contactAvatar },
                           'w-9 h-9'
@@ -1226,11 +1544,14 @@ export function ChatPanel(props: ChatPanelProps) {
                 filteredUsers.length === 0 ? (
                   <div className="text-xs text-gray-500 italic p-3 text-center space-y-1">
                     {searchQuery.trim() ? (
-                      <p>No se encontró ningún usuario con "{searchQuery}".</p>
+                      <>
+                        <p className="font-semibold text-sky-900 not-italic">No se encontró ningún contacto</p>
+                        <p>Por privacidad, para encontrar a alguien que no esté en tu agenda escribe su <b>correo electrónico exacto</b> o su <b>número de teléfono completo</b>.</p>
+                      </>
                     ) : (
                       <>
                         <p className="font-semibold text-sky-900 not-italic">Tu lista de contactos está vacía</p>
-                        <p>Aquí solo aparecen tus contactos agendados en el móvil. Usa el buscador superior para encontrar amigos por nombre, correo o teléfono.</p>
+                        <p>Aquí aparecen tus contactos agendados en el móvil. Para añadir a alguien nuevo, escribe su correo electrónico o teléfono exacto en el buscador superior.</p>
                       </>
                     )}
                   </div>
@@ -1250,7 +1571,7 @@ export function ChatPanel(props: ChatPanelProps) {
                         }}
                         className={`w-full flex items-center gap-2 p-1.5 rounded-lg text-left mb-1 cursor-pointer ${selectedContact?.id === c.id ? 'bg-sky-100 border border-sky-300' : 'hover:bg-sky-50'}`}
                       >
-                        {!compactView && <div className={`p-0.5 rounded border-2 ${STATUS_COLORS[c.status]}`}>{renderAvatar(c, 'w-8 h-8')}</div>}
+                        {!compactView && <div className={`p-0.5 rounded-full border-2 ${STATUS_COLORS[c.status]}`}>{renderAvatar(c, 'w-8 h-8')}</div>}
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
                             <MsnStatusGem status={c.status} />
@@ -1290,133 +1611,159 @@ export function ChatPanel(props: ChatPanelProps) {
           />
         )}
 
-        {selectedChannel ? (
-          <>
-            <div className="p-2.5 bg-gradient-to-r from-[#e0f2fe] via-[#f0f9ff] to-[#dcfce7] border-b border-sky-200 flex items-center justify-between gap-2 shrink-0">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <button
-                  type="button"
-                  onClick={() => setSelectedChannelId(null)}
-                  className="md:hidden p-1.5 rounded-lg bg-white border border-sky-200 text-sky-900 shrink-0 cursor-pointer"
-                >
-                  <ArrowLeft className="w-4 h-4" />
-                </button>
-                <div className={`w-10 h-10 rounded-full bg-gradient-to-br ${selectedChannel.gradient} text-white font-black text-base flex items-center justify-center shadow-sm shrink-0`}>
-                  {selectedChannel.name.slice(0, 1).toUpperCase()}
-                </div>
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <h2 className="font-black text-sky-950 text-sm truncate">{selectedChannel.name}</h2>
-                    <span className="text-[10px] font-bold px-2 py-0.2 rounded-full bg-emerald-100 text-emerald-800">
-                      {selectedChannel.followers.length} {selectedChannel.followers.length === 1 ? 'seguidor' : 'seguidores'}
-                    </span>
+        {selectedChannel ? (() => {
+          const isChannelOwner = selectedChannel.ownerEmail === currentUser.email || selectedChannel.ownerEmail === 'sistema@kovio.app';
+          const canPostInChannel = isChannelOwner || Boolean(selectedChannel.allowSubscribersPost && selectedChannel.followers.includes(currentUser.email));
+
+          return (
+            <>
+              <div className="p-2.5 bg-gradient-to-r from-[#e0f2fe] via-[#f0f9ff] to-[#dcfce7] border-b border-sky-200 flex items-center justify-between gap-2 shrink-0 flex-wrap">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedChannelId(null)}
+                    className="md:hidden p-1.5 rounded-lg bg-white border border-sky-200 text-sky-900 shrink-0 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                  </button>
+                  <div className={`w-10 h-10 rounded-full bg-gradient-to-br ${selectedChannel.gradient} text-white font-black text-base flex items-center justify-center shadow-sm shrink-0`}>
+                    {selectedChannel.name.slice(0, 1).toUpperCase()}
                   </div>
-                  <p className="text-xs text-slate-600 truncate">{selectedChannel.description}</p>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => onFollowChannel(selectedChannel.id)}
-                className={`px-3.5 py-1.5 rounded-full text-xs font-extrabold cursor-pointer transition shrink-0 ${
-                  selectedChannel.followers.includes(currentUser.email)
-                    ? 'bg-white text-emerald-700 border border-emerald-300 hover:bg-red-50 hover:text-red-600 hover:border-red-200'
-                    : 'bg-gradient-to-r from-[#0284c7] to-[#22c55e] text-white shadow-sm'
-                }`}
-              >
-                {selectedChannel.followers.includes(currentUser.email) ? 'Siguiendo ✓' : '+ Seguir canal'}
-              </button>
-            </div>
-
-            <div className="flex-1 min-h-0 p-4 overflow-y-auto space-y-3 bg-gradient-to-b from-[#f5fbff] to-white">
-              <div className="mx-auto max-w-md px-3.5 py-2 rounded-2xl bg-sky-50 border border-sky-200/80 text-center">
-                <p className="text-[11px] text-sky-900 font-medium">
-                  📢 Canal público creado por <b>{selectedChannel.ownerName}</b>. Las publicaciones se sincronizan en tiempo real con todos los seguidores.
-                </p>
-              </div>
-
-              {selectedChannel.posts.map((post) => (
-                <div
-                  key={post.id}
-                  className="max-w-lg mx-auto bg-white rounded-2xl p-3.5 border border-sky-100 shadow-sm space-y-2"
-                >
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="font-extrabold text-[#0284c7]">{post.authorName}</span>
-                    <span className="text-slate-400">{post.timestamp}</span>
-                  </div>
-                  {post.mediaUrl && (
-                    <img
-                      src={post.mediaUrl}
-                      alt="Publicación del canal"
-                      className="w-full max-h-72 object-contain rounded-xl border border-sky-100 bg-slate-50"
-                    />
-                  )}
-                  {post.text && (
-                    <div className="text-sm text-slate-800 leading-relaxed">
-                      <WhatsappEmojiText text={post.text} color="#1e293b" />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <h2 className="font-black text-sky-950 text-sm truncate">{selectedChannel.name}</h2>
+                      <span className="text-[10px] font-bold px-2 py-0.2 rounded-full bg-emerald-100 text-emerald-800">
+                        {selectedChannel.followers.length} {selectedChannel.followers.length === 1 ? 'seguidor' : 'seguidores'}
+                      </span>
                     </div>
-                  )}
+                    <p className="text-xs text-slate-600 truncate">{selectedChannel.description}</p>
+                  </div>
                 </div>
-              ))}
-              <div ref={messagesEndRef} />
-            </div>
 
-            {(selectedChannel.ownerEmail === currentUser.email || selectedChannel.ownerEmail === 'sistema@kovio.app') ? (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!channelPostText.trim()) return;
-                  onPostChannel(selectedChannel.id, channelPostText.trim());
-                  setChannelPostText('');
-                }}
-                className="p-2.5 bg-white border-t border-sky-200 flex items-center gap-2 shrink-0"
-              >
-                <button
-                  type="button"
-                  onClick={() => channelPhotoInputRef.current?.click()}
-                  title="Publicar imagen en el canal"
-                  className="p-2 rounded-full bg-sky-50 hover:bg-sky-100 text-[#0284c7] border border-sky-200 cursor-pointer shrink-0"
-                >
-                  <ImageIcon className="w-4 h-4" />
-                </button>
-                <input
-                  ref={channelPhotoInputRef}
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (!file) return;
-                    const reader = new FileReader();
-                    reader.onloadend = () => {
-                      onPostChannel(selectedChannel.id, channelPostText.trim(), reader.result as string);
-                      setChannelPostText('');
-                    };
-                    reader.readAsDataURL(file);
-                    e.target.value = '';
-                  }}
-                />
-                <input
-                  type="text"
-                  value={channelPostText}
-                  onChange={(e) => setChannelPostText(e.target.value)}
-                  placeholder={`Publicar novedad en ${selectedChannel.name}...`}
-                  className="flex-1 min-w-0 px-3.5 py-2 text-sm border border-sky-300 rounded-full focus:outline-none focus:border-sky-500"
-                />
-                <button
-                  type="submit"
-                  className="px-4 py-2 msn-btn-glossy font-bold text-xs rounded-full flex items-center gap-1 shrink-0 cursor-pointer"
-                >
-                  <Send className="w-3.5 h-3.5" /> Publicar
-                </button>
-              </form>
-            ) : (
-              <div className="p-2.5 bg-sky-50 border-t border-sky-100 text-center text-[11px] text-slate-500 shrink-0">
-                Solo el administrador (<b>{selectedChannel.ownerName}</b>) puede publicar novedades en este canal.
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {selectedChannel.ownerEmail === currentUser.email && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleChannelPosting(selectedChannel.id, !selectedChannel.allowSubscribersPost)}
+                      title="Permitir o bloquear que tus seguidores escriban en este canal"
+                      className={`px-3 py-1.5 rounded-full text-[11px] font-extrabold border cursor-pointer transition flex items-center gap-1 ${
+                        selectedChannel.allowSubscribersPost
+                          ? 'bg-emerald-600 text-white border-emerald-700 shadow-xs'
+                          : 'bg-white text-slate-700 border-sky-200 hover:bg-sky-50'
+                      }`}
+                    >
+                      <Users className="w-3.5 h-3.5" />
+                      <span>{selectedChannel.allowSubscribersPost ? 'Seguidores escriben: SÍ' : 'Seguidores escriben: NO'}</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => onFollowChannel(selectedChannel.id)}
+                    className={`px-3.5 py-1.5 rounded-full text-xs font-extrabold cursor-pointer transition shrink-0 ${
+                      selectedChannel.followers.includes(currentUser.email)
+                        ? 'bg-white text-emerald-700 border border-emerald-300 hover:bg-red-50 hover:text-red-600 hover:border-red-200'
+                        : 'bg-gradient-to-r from-[#0284c7] to-[#22c55e] text-white shadow-sm'
+                    }`}
+                  >
+                    {selectedChannel.followers.includes(currentUser.email) ? 'Siguiendo ✓' : '+ Seguir canal'}
+                  </button>
+                </div>
               </div>
-            )}
-          </>
-        ) : activeTargetId ? (
+
+              <div className="flex-1 min-h-0 p-4 overflow-y-auto space-y-3 bg-gradient-to-b from-[#f5fbff] to-white">
+                <div className="mx-auto max-w-md px-3.5 py-2 rounded-2xl bg-sky-50 border border-sky-200/80 text-center">
+                  <p className="text-[11px] text-sky-900 font-medium">
+                    📢 Canal público creado por <b>{selectedChannel.ownerName}</b>.{' '}
+                    {selectedChannel.allowSubscribersPost
+                      ? 'Los seguidores tienen permiso para escribir en este canal.'
+                      : 'Solo el creador puede publicar novedades aquí.'}
+                  </p>
+                </div>
+
+                {selectedChannel.posts.map((post) => (
+                  <div
+                    key={post.id}
+                    className="max-w-lg mx-auto bg-white rounded-2xl p-3.5 border border-sky-100 shadow-sm space-y-2"
+                  >
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-extrabold text-[#0284c7]">{post.authorName}</span>
+                      <span className="text-slate-400">{post.timestamp}</span>
+                    </div>
+                    {post.mediaUrl && (
+                      <img
+                        src={post.mediaUrl}
+                        alt="Publicación del canal"
+                        className="w-full max-h-72 object-contain rounded-xl border border-sky-100 bg-slate-50"
+                      />
+                    )}
+                    {post.text && (
+                      <div className="text-sm text-slate-800 leading-relaxed">
+                        <WhatsappEmojiText text={post.text} color="#1e293b" />
+                      </div>
+                    )}
+                  </div>
+                ))}
+                <div ref={messagesEndRef} />
+              </div>
+
+              {canPostInChannel ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!channelPostText.trim()) return;
+                    onPostChannel(selectedChannel.id, channelPostText.trim());
+                    setChannelPostText('');
+                  }}
+                  className="p-2.5 bg-white border-t border-sky-200 flex items-center gap-2 shrink-0"
+                >
+                  <button
+                    type="button"
+                    onClick={() => channelPhotoInputRef.current?.click()}
+                    title="Publicar imagen en el canal"
+                    className="p-2 rounded-full bg-sky-50 hover:bg-sky-100 text-[#0284c7] border border-sky-200 cursor-pointer shrink-0"
+                  >
+                    <ImageIcon className="w-4 h-4" />
+                  </button>
+                  <input
+                    ref={channelPhotoInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      const reader = new FileReader();
+                      reader.onloadend = () => {
+                        onPostChannel(selectedChannel.id, channelPostText.trim(), reader.result as string);
+                        setChannelPostText('');
+                      };
+                      reader.readAsDataURL(file);
+                      e.target.value = '';
+                    }}
+                  />
+                  <input
+                    type="text"
+                    value={channelPostText}
+                    onChange={(e) => setChannelPostText(e.target.value)}
+                    placeholder={`Publicar novedad en ${selectedChannel.name}...`}
+                    className="flex-1 min-w-0 px-3.5 py-2 text-sm border border-sky-300 rounded-full focus:outline-none focus:border-sky-500"
+                  />
+                  <button
+                    type="submit"
+                    className="px-4 py-2 msn-btn-glossy font-bold text-xs rounded-full flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" /> Publicar
+                  </button>
+                </form>
+              ) : (
+                <div className="p-2.5 bg-sky-50 border-t border-sky-100 text-center text-[11px] text-slate-500 shrink-0">
+                  Solo el administrador (<b>{selectedChannel.ownerName}</b>) puede publicar novedades en este canal.
+                </div>
+              )}
+            </>
+          );
+        })() : activeTargetId ? (
           <>
             <div className="p-2 md:p-2.5 bg-gradient-to-b from-sky-100 to-sky-50 border-b border-sky-200 flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
@@ -1441,7 +1788,7 @@ export function ChatPanel(props: ChatPanelProps) {
                   const presence = formatPresenceHeader(selectedContact);
                   return (
                     <>
-                      <div className={`p-0.5 rounded-lg border-2 msn-avatar-frame shrink-0 ${STATUS_COLORS[selectedContact.status]}`}>
+                      <div className={`p-0.5 rounded-full border-2 shrink-0 ${STATUS_COLORS[selectedContact.status]}`}>
                         {renderAvatar(selectedContact, 'w-9 h-9 md:w-11 md:h-11')}
                       </div>
                       <div className="min-w-0">
@@ -1471,18 +1818,46 @@ export function ChatPanel(props: ChatPanelProps) {
               </div>
 
               {selectedGroup && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (window.confirm(`¿Eliminar o salir de la sala "${selectedGroup.name}"?`)) {
-                      onDeleteGroup(selectedGroup.id);
-                    }
-                  }}
-                  title="Eliminar sala grupal"
-                  className="px-2.5 py-1 rounded-full bg-white hover:bg-red-50 text-red-600 border border-red-200 text-xs font-bold flex items-center gap-1 shadow-2xs shrink-0 cursor-pointer transition"
-                >
-                  <X className="w-3.5 h-3.5" /> <span className="hidden sm:inline">Eliminar sala</span>
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const roomEmails = otherUsers
+                        .filter((u) => selectedGroup.members.includes(u.username))
+                        .map((u) => u.email);
+                      onStartGroupCall(selectedGroup.name, roomEmails, false);
+                    }}
+                    title="Llamada grupal con los miembros de esta sala"
+                    className="msn-btn-glossy px-2.5 py-1.5 rounded text-xs font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Phone className="w-3.5 h-3.5" /> <span className="hidden sm:inline">Llamar grupo</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const roomEmails = otherUsers
+                        .filter((u) => selectedGroup.members.includes(u.username))
+                        .map((u) => u.email);
+                      onStartGroupCall(selectedGroup.name, roomEmails, true);
+                    }}
+                    title="Videollamada grupal con los miembros de esta sala"
+                    className="msn-btn-glossy px-2.5 py-1.5 rounded text-xs font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Video className="w-3.5 h-3.5" /> <span className="hidden sm:inline">Vídeo grupo</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (window.confirm(`¿Eliminar o salir de la sala "${selectedGroup.name}"?`)) {
+                        onDeleteGroup(selectedGroup.id);
+                      }
+                    }}
+                    title="Eliminar sala grupal"
+                    className="px-2.5 py-1 rounded-full bg-white hover:bg-red-50 text-red-600 border border-red-200 text-xs font-bold flex items-center gap-1 shadow-2xs shrink-0 cursor-pointer transition"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               )}
 
               {selectedContact && (
@@ -1492,20 +1867,16 @@ export function ChatPanel(props: ChatPanelProps) {
                       <button
                         type="button"
                         onClick={() => onStartCall(false)}
-                        title={selectedContact.status === 'offline' ? 'El contacto está desconectado' : 'Llamar'}
-                        className={`msn-btn-glossy px-2.5 py-1.5 rounded text-xs font-bold text-sky-950 flex items-center gap-1 cursor-pointer ${
-                          selectedContact.status === 'offline' ? 'opacity-50' : ''
-                        }`}
+                        title="Llamar"
+                        className="msn-btn-glossy px-2.5 py-1.5 rounded text-xs font-bold text-sky-950 flex items-center gap-1 cursor-pointer"
                       >
                         <Phone className="w-3.5 h-3.5 text-emerald-600" /> <span className="hidden sm:inline">Llamar</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => onStartCall(true)}
-                        title={selectedContact.status === 'offline' ? 'El contacto está desconectado' : 'Videollamada'}
-                        className={`msn-btn-glossy px-2.5 py-1.5 rounded text-xs font-bold text-sky-950 flex items-center gap-1 cursor-pointer ${
-                          selectedContact.status === 'offline' ? 'opacity-50' : ''
-                        }`}
+                        title="Videollamada"
+                        className="msn-btn-glossy px-2.5 py-1.5 rounded text-xs font-bold text-sky-950 flex items-center gap-1 cursor-pointer"
                       >
                         <Video className="w-3.5 h-3.5 text-sky-600" /> <span className="hidden sm:inline">Vídeo</span>
                       </button>
@@ -1739,13 +2110,13 @@ export function ChatPanel(props: ChatPanelProps) {
               {selectedContact && (
                 <div className="hidden lg:flex w-32 bg-gradient-to-b from-sky-50/80 to-white border-l border-sky-100 p-3 flex-col justify-between items-center">
                   <div className="flex flex-col items-center gap-1">
-                    <div className={`p-1 rounded-xl border-2 msn-avatar-frame ${STATUS_COLORS[selectedContact.status]}`}>
+                    <div className={`p-1 rounded-full border-2 ${STATUS_COLORS[selectedContact.status]}`}>
                       {renderAvatar(selectedContact, 'w-20 h-20')}
                     </div>
                     <span className="text-[11px] font-semibold text-gray-600 truncate max-w-[100px]">{selectedContact.username}</span>
                   </div>
                   <div className="flex flex-col items-center gap-1">
-                    <div className={`p-1 rounded-xl border-2 msn-avatar-frame ${STATUS_COLORS[currentUser.status]}`}>
+                    <div className={`p-1 rounded-full border-2 ${STATUS_COLORS[currentUser.status]}`}>
                       {renderAvatar(currentUser, 'w-20 h-20')}
                     </div>
                     <span className="text-[11px] font-semibold text-sky-800 truncate max-w-[100px]">{currentUser.username}</span>
@@ -1881,11 +2252,210 @@ export function ChatPanel(props: ChatPanelProps) {
             </h2>
             <p className="font-semibold text-sky-900 mt-1">Selecciona un contacto o busca uno nuevo</p>
             <p className="text-xs text-gray-500 mt-1 text-center max-w-xs">
-              Usa el buscador superior para encontrar amigos por nombre, correo o teléfono, o explora Novedades y Llamadas.
+              Para agregar un contacto nuevo, escribe su correo electrónico o teléfono exacto en el buscador superior.
             </p>
           </div>
         )}
       </div>
+
+      {/* =====================================================================
+          MODAL DE CUENTA, SEGURIDAD Y ELIMINACIÓN PERMANENTE DE CUENTA (⚙️ Cuenta)
+         ===================================================================== */}
+      {showAccountModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-3">
+          <div className="w-full max-w-md bg-gradient-to-b from-white via-[#f5fbff] to-[#e6f7ff] border-2 border-white rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[90dvh]">
+            <div className="p-4 bg-gradient-to-r from-[#0284c7] via-[#0ea5e9] to-[#22c55e] text-white flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2">
+                <Settings className="w-5 h-5" />
+                <h3 className="font-black text-base">Mi Cuenta · Kovio+</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAccountModal(false)}
+                className="p-1 rounded-full bg-white/20 hover:bg-white/30 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-4 overflow-y-auto">
+              {/* Tarjeta resumen de perfil */}
+              <div className="flex items-center gap-3 p-3 rounded-2xl bg-white border border-sky-100 shadow-2xs">
+                <div className={`p-0.5 rounded-full border-2 shrink-0 ${STATUS_COLORS[currentUser.status]}`}>
+                  {renderAvatar(currentUser, 'w-14 h-14')}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-black text-sky-950 truncate">{currentUser.username}</p>
+                  <p className="text-xs font-medium text-slate-500 truncate">{currentUser.email}</p>
+                  <span className="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold">
+                    <ShieldCheck className="w-3 h-3" /> Cifrado E2EE Activo
+                  </span>
+                </div>
+              </div>
+
+              {/* Información de privacidad de búsqueda */}
+              <div className="p-3 rounded-2xl bg-sky-50/90 border border-sky-200/80 text-xs text-sky-950 space-y-1">
+                <p className="font-extrabold flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-[#0284c7]" /> Privacidad de búsqueda protegida
+                </p>
+                <p className="text-[11px] text-slate-600 leading-relaxed">
+                  Tu cuenta no aparece en búsquedas públicas por nombre. Solo las personas que tengan tu correo electrónico o número de teléfono exacto (o te tengan en su agenda) pueden encontrarte.
+                </p>
+              </div>
+
+              {/* Zona de Peligro: Eliminar cuenta permanentemente */}
+              <div className="p-3.5 rounded-2xl bg-red-50/90 border border-red-200 space-y-2.5">
+                <div className="flex items-center gap-2 text-red-700">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <h4 className="text-xs font-black uppercase tracking-wide">Eliminar cuenta permanentemente</h4>
+                </div>
+                <p className="text-[11px] text-red-900/85 leading-relaxed">
+                  Esta acción borrará de forma irreversible tu cuenta <b>{currentUser.email}</b>, tus mensajes almacenados, tus estados y tus canales creados.
+                </p>
+                <div className="space-y-1.5 pt-1">
+                  <label className="text-[11px] font-bold text-red-800 block">
+                    Escribe <b>ELIMINAR</b> para confirmar:
+                  </label>
+                  <input
+                    type="text"
+                    value={deleteConfirmText}
+                    onChange={(e) => setDeleteConfirmText(e.target.value)}
+                    placeholder="ELIMINAR"
+                    className="w-full px-3 py-2 text-xs font-bold tracking-wider text-red-900 bg-white border border-red-300 rounded-xl focus:outline-none focus:border-red-500"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={deleteConfirmText.trim().toUpperCase() !== 'ELIMINAR' || isDeletingAccount}
+                  onClick={() => {
+                    if (deleteConfirmText.trim().toUpperCase() !== 'ELIMINAR') return;
+                    setIsDeletingAccount(true);
+                    const cleanEmail = currentUser.email;
+                    socket?.emit('user:delete_account');
+
+                    setTimeout(() => {
+                      localStorage.removeItem('kovio_session_data');
+                      localStorage.removeItem(`kovio_call_history_${cleanEmail}`);
+                      localStorage.removeItem(`kovio_unread_chats_${cleanEmail}`);
+                      localStorage.removeItem(`kovio_unseen_missed_${cleanEmail}`);
+                      localStorage.removeItem(`kovio_story_privacy_${cleanEmail}`);
+                      window.location.reload();
+                    }, 700);
+                  }}
+                  className="w-full py-2.5 rounded-full font-extrabold text-xs text-white bg-red-600 hover:bg-red-700 disabled:opacity-45 shadow-md cursor-pointer transition flex items-center justify-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{isDeletingAccount ? 'Eliminando cuenta...' : 'Eliminar mi cuenta para siempre'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL PARA INICIAR LLAMADA O VIDEOLLAMADA GRUPAL */}
+      {showGroupCallModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3">
+          <div className="w-full max-w-sm bg-gradient-to-b from-white via-[#f5fbff] to-[#e6f7ff] border-2 border-white rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[85dvh]">
+            <div className="p-4 bg-gradient-to-r from-[#0284c7] via-[#0ea5e9] to-[#22c55e] text-white flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2">
+                <Users className="w-5 h-5" />
+                <h3 className="font-black text-base">Llamada Grupal Kovio+</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowGroupCallModal(false)}
+                className="p-1 rounded-full bg-white/20 hover:bg-white/30 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3 flex-1 overflow-y-auto">
+              <div>
+                <label className="text-xs font-bold text-sky-950 block mb-1">Nombre de la llamada (opcional)</label>
+                <input
+                  type="text"
+                  maxLength={36}
+                  placeholder={`Llamada de ${currentUser.username}`}
+                  value={groupCallTitle}
+                  onChange={(e) => setGroupCallTitle(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-sky-200 rounded-xl focus:outline-none focus:border-sky-400"
+                />
+              </div>
+
+              <div className="flex items-center justify-between bg-white border border-sky-200 rounded-xl px-3 py-2">
+                <span className="text-xs font-bold text-sky-950 flex items-center gap-1.5">
+                  <Video className="w-4 h-4 text-[#0284c7]" /> Incluir cámara (Videollamada)
+                </span>
+                <input
+                  type="checkbox"
+                  checked={groupCallWithVideo}
+                  onChange={(e) => setGroupCallWithVideo(e.target.checked)}
+                  className="w-4 h-4 rounded text-[#22c55e] cursor-pointer"
+                />
+              </div>
+
+              <div>
+                <p className="text-xs font-bold text-sky-950 mb-1.5">
+                  Selecciona participantes ({selectedCallEmails.length}):
+                </p>
+                <div className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
+                  {agendaUsers.map((contact) => {
+                    const checked = selectedCallEmails.includes(contact.email);
+                    return (
+                      <button
+                        key={contact.email}
+                        type="button"
+                        onClick={() =>
+                          setSelectedCallEmails((prev) =>
+                            checked ? prev.filter((em) => em !== contact.email) : [...prev, contact.email]
+                          )
+                        }
+                        className={`w-full flex items-center gap-2.5 p-2 rounded-2xl border text-left transition cursor-pointer ${
+                          checked ? 'bg-emerald-50 border-emerald-400' : 'bg-white border-sky-100 hover:bg-sky-50'
+                        }`}
+                      >
+                        {renderAvatar(contact, 'w-8 h-8')}
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-extrabold text-slate-800 truncate">{contact.username}</p>
+                          <p className="text-[10px] text-slate-400 truncate">{STATUS_LABELS[contact.status]}</p>
+                        </div>
+                        <span
+                          className={`w-5 h-5 rounded-full flex items-center justify-center border-2 ${
+                            checked ? 'bg-[#22c55e] border-[#22c55e] text-white' : 'border-slate-300 bg-white'
+                          }`}
+                        >
+                          {checked && <Check className="w-3 h-3 stroke-[3]" />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  {agendaUsers.length === 0 && (
+                    <p className="text-xs text-slate-500 text-center py-4">
+                      No tienes contactos en tu lista para invitar.
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={selectedCallEmails.length === 0}
+                onClick={() => {
+                  const title = groupCallTitle.trim() || `Llamada grupal de ${currentUser.username}`;
+                  onStartGroupCall(title, selectedCallEmails, groupCallWithVideo);
+                  setShowGroupCallModal(false);
+                }}
+                className="w-full py-2.5 rounded-full font-bold text-xs text-white bg-gradient-to-r from-[#0284c7] to-[#22c55e] disabled:opacity-50 shadow-md cursor-pointer flex items-center justify-center gap-1.5"
+              >
+                {groupCallWithVideo ? <Video className="w-4 h-4" /> : <PhoneCall className="w-4 h-4" />}
+                <span>Iniciar llamada grupal ({selectedCallEmails.length})</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* MODAL CREAR CANAL REAL EN KOVIO+ */}
       {showCreateChannelModal && (
@@ -1894,9 +2464,10 @@ export function ChatPanel(props: ChatPanelProps) {
             onSubmit={(e) => {
               e.preventDefault();
               if (!newChannelName.trim()) return;
-              onCreateChannel(newChannelName.trim(), newChannelDesc.trim());
+              onCreateChannel(newChannelName.trim(), newChannelDesc.trim(), newChannelAllowPosts);
               setNewChannelName('');
               setNewChannelDesc('');
+              setNewChannelAllowPosts(false);
               setShowCreateChannelModal(false);
             }}
             className="w-full max-w-sm bg-gradient-to-b from-white via-[#f5fbff] to-[#e6f7ff] border-2 border-white rounded-3xl shadow-2xl overflow-hidden"
@@ -1935,6 +2506,18 @@ export function ChatPanel(props: ChatPanelProps) {
                   className="w-full px-3 py-2 text-xs bg-white border border-sky-200 rounded-xl focus:outline-none focus:border-sky-400 resize-none"
                 />
               </div>
+              <label className="flex items-center justify-between bg-white border border-sky-200 rounded-xl px-3 py-2.5 cursor-pointer select-none">
+                <div className="pr-2">
+                  <p className="text-xs font-extrabold text-sky-950">Permitir que los seguidores escriban</p>
+                  <p className="text-[10px] text-slate-500">Si lo desactivas, solo tú podrás publicar mensajes en el canal</p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={newChannelAllowPosts}
+                  onChange={(e) => setNewChannelAllowPosts(e.target.checked)}
+                  className="w-4 h-4 rounded text-[#22c55e] cursor-pointer shrink-0"
+                />
+              </label>
               <button
                 type="submit"
                 className="w-full py-2.5 rounded-full font-bold text-xs text-white bg-gradient-to-r from-[#0284c7] to-[#22c55e] shadow-md cursor-pointer"
@@ -1946,7 +2529,7 @@ export function ChatPanel(props: ChatPanelProps) {
         </div>
       )}
 
-      {/* MODAL DE PRIVACIDAD DE ESTADOS (CANDADO 🔒) SINCRONIZADO CON SERVIDOR */}
+      {/* MODAL DE PRIVACIDAD DE ESTADOS (CANDADO 🔒) */}
       {showStoryPrivacyModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3">
           <div className="w-full max-w-md bg-gradient-to-b from-white via-[#f5fbff] to-[#e6f7ff] border-2 border-white rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[85dvh]">
@@ -2044,7 +2627,7 @@ export function ChatPanel(props: ChatPanelProps) {
                               : 'bg-white/90 border-sky-100 hover:bg-sky-50/50'
                           }`}
                         >
-                          {renderAvatar(contact, 'w-9 h-9 rounded-full')}
+                          {renderAvatar(contact, 'w-9 h-9')}
                           <div className="flex-1 min-w-0">
                             <p className="text-xs font-extrabold text-slate-800 truncate">{contact.username}</p>
                             <p className="text-[10px] text-slate-400 truncate">{contact.email}</p>
