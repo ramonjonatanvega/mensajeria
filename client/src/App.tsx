@@ -1,4 +1,7 @@
-﻿import React, { useState, useEffect, useRef, useMemo } from 'react';
+﻿// ============================================================================
+// BLOQUE 1 DE 6: Importaciones, puente KovioNative (con getFcmToken) y sonidos
+// ============================================================================
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { io, Socket } from 'socket.io-client';
 import { check } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
@@ -25,11 +28,12 @@ declare global {
       updateBadge: (totalCount: number) => void;
       cancelCallNotification?: () => void;
       showNotification: (title: string, body: string, isCall: boolean, totalBadge: number) => void;
+      getFcmToken?: () => string;
     };
   }
 }
 
-const APP_VERSION = '0.1.8';
+const APP_VERSION = '0.1.9';
 const RAILWAY_URL = atob('aHR0cHM6Ly9tZW5zYWplcmlhLXByb2R1Y3Rpb24tZGE3ODM5MDYudXAucmFpbHdheS5hcHA=');
 
 function syncAppIconBadge(totalCount: number) {
@@ -184,7 +188,6 @@ export default function App() {
     offer?: RTCSessionDescriptionInit | null;
   } | null>(null);
 
-  // Estados de llamada grupal (invitación entrante y sala grupal activa)
   const [incomingGroupCall, setIncomingGroupCall] = useState<{
     callId: string;
     roomName: string;
@@ -252,7 +255,6 @@ export default function App() {
     syncAppIconBadge(totalBadgeCount);
   }, [totalBadgeCount]);
 
-  // Tono de llamada entrante (individual o grupal) + vibración periódica
   useEffect(() => {
     if (!incomingCall && !incomingGroupCall) {
       try {
@@ -305,7 +307,9 @@ export default function App() {
       setCallHistory([]);
     }
   }, [currentUser?.email, socket]);
-
+// ============================================================================
+// BLOQUE 2 DE 6: Gestión de no leídos, conexión Socket.IO y registro Push FCM
+// ============================================================================
   const incrementUnreadChat = (chatKey: string) => {
     if (!chatKey) return;
     setUnreadByChat((prev) => {
@@ -482,6 +486,7 @@ export default function App() {
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
+
     newSocket.on('auth:token_expired', () => {
       localStorage.removeItem('kovio_session_data');
       setIsLoggingIn(false);
@@ -514,6 +519,17 @@ export default function App() {
 
       if (e2eeKeysRef.current) {
         newSocket.emit('user:update', { publicKey: e2eeKeysRef.current.publicKeyJwk });
+      }
+
+      // Envía el token Firebase Push (FCM) del móvil Android al servidor para recibir
+      // notificaciones en pantalla de bloqueo incluso cuando la app esté cerrada.
+      try {
+        const fcmToken = window.KovioNative?.getFcmToken?.() || '';
+        if (fcmToken) {
+          newSocket.emit('push:register_token', { token: fcmToken });
+        }
+      } catch {
+        // Ignorar fuera de Android
       }
 
       if (user.isReconnect) {
@@ -564,7 +580,6 @@ export default function App() {
 
       setUsers(u);
 
-      // Mantiene sincronizado nuestro propio perfil si se actualiza el nombre
       setCurrentUser((me) => {
         if (!me) return null;
         const freshMe = u.find((item) => item.email === me.email);
@@ -613,7 +628,9 @@ export default function App() {
         return curr;
       });
     });
-
+// ============================================================================
+// BLOQUE 3 DE 6: Historias, canales, historial de chat, mensajes y llamadas
+// ============================================================================
     newSocket.on('stories:update', (list: MsnStory[]) => setStories(list));
 
     newSocket.on('story:privacy_state', (serverRule: StoryPrivacySettings | null) => {
@@ -933,8 +950,9 @@ export default function App() {
         return matchesActive ? null : curr;
       });
     });
-
-    // Invitación a llamada o videollamada grupal
+// ============================================================================
+// BLOQUE 4 DE 6: Llamadas grupales, salas, login, envío y edición de mensajes
+// ============================================================================
     newSocket.on('group_call:invite', (d: { callId: string; roomName: string; hostId: string; hostName: string; hostAvatar: string; withVideo: boolean; memberNames: string[] }) => {
       if (isContactBlocked(d.hostId)) return;
       playMsnSound('call');
@@ -946,6 +964,7 @@ export default function App() {
         totalBadgeRef.current + 1
       );
     });
+
     newSocket.on('group:joined', (group: GroupRoom) => {
       playMsnSound('login');
       setGroups((prev) => (prev.some((g) => g.id === group.id) ? prev : [...prev, group]));
@@ -1213,10 +1232,11 @@ export default function App() {
       [selectedContact.id]: [...(p[selectedContact.id] || []), { fromId: 'me', senderName: currentUser.username, text: `${winkEmoji} Enviaste un guiño: ${winkName}`, timestamp: '', isSystem: true }]
     }));
   };
-
+// ============================================================================
+// BLOQUE 5A DE 6: Pantalla de login (fondo, cabecera y campos de usuario/código)
+// ============================================================================
   if (!currentUser) {
     const isConnected = status !== 'offline';
-
     return (
       <div className="h-full min-h-0 w-full overflow-y-auto flex items-center justify-center p-4 relative bg-gradient-to-b from-[#cdeeff] via-[#e2f5ff] to-[#bfe6fb]">
         <div className="absolute top-10 left-14 w-32 h-32 rounded-full bg-white/45 border border-white/90 shadow-[inset_0_6px_16px_rgba(255,255,255,0.95),0_8px_20px_rgba(14,165,233,0.1)] pointer-events-none" />
@@ -1372,7 +1392,9 @@ export default function App() {
                     />
                   </div>
                 )}
-
+// ============================================================================
+// BLOQUE 5B DE 6: Pantalla de login (contraseña, estado, botones y aviso APK)
+// ============================================================================
                 <div className="relative flex items-center bg-white border border-[#bae6fd] rounded-xl shadow-[inset_0_1px_2px_rgba(2,132,199,0.06)] focus-within:border-[#38bdf8] px-3.5 py-1.5">
                   <Lock className="w-4 h-4 text-[#7dd3fc] mr-2.5 shrink-0" />
                   <div className="flex-1 flex flex-col">
@@ -1573,7 +1595,9 @@ export default function App() {
       </div>
     );
   }
-
+// ============================================================================
+// BLOQUE 6 DE 6: Vista principal del chat, llamadas, canales e historias
+// ============================================================================
   const visibleUsers = users.filter((u) => u.email !== currentUser.email && u.id !== socket?.id);
 
   return (

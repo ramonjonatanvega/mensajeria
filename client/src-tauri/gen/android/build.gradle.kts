@@ -1,3 +1,6 @@
+// ============================================================================
+// ConfiguraciÃ³n raÃ­z de Gradle para Android con soporte Firebase Push (FCM)
+// ============================================================================
 buildscript {
     repositories {
         google()
@@ -19,4 +22,3 @@ allprojects {
 tasks.register("clean").configure {
     delete("build")
 }
-

@@ -1,3 +1,6 @@
+// ============================================================================
+// PARTE 1 DE 4: Importaciones, almacenamiento de archivos, Gmail API y SMS
+// ============================================================================
 import express from 'express';
 import http from 'http';
 import cors from 'cors';
@@ -23,6 +26,7 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '15mb' }));
 
+// Directorio persistente de datos (en Railway usa /data si existe)
 const dataBaseDir = process.env.DB_PATH
   ? path.dirname(process.env.DB_PATH)
   : fs.existsSync('/data')
@@ -36,6 +40,7 @@ if (!fs.existsSync(uploadsDir)) {
 
 app.use('/uploads', express.static(uploadsDir));
 
+// Configuración de subida de archivos multimedia (imágenes, vídeos, audios)
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, uploadsDir),
   filename: (_req, file, cb) => {
@@ -77,6 +82,7 @@ app.get('/', (_req, res) => {
   res.json({ ok: true, service: 'Kovio+ Messenger Server', status: 'online' });
 });
 
+// Envío de códigos de verificación por Gmail API (OAuth2)
 async function sendRealVerificationEmail(toEmail: string, code: string): Promise<void> {
   const clientId = process.env.GMAIL_CLIENT_ID;
   const clientSecret = process.env.GMAIL_CLIENT_SECRET;
@@ -148,6 +154,7 @@ async function sendRealVerificationEmail(toEmail: string, code: string): Promise
   }
 }
 
+// Envío de códigos de verificación por SMS (Twilio / Vonage)
 async function sendRealVerificationSms(toPhone: string, code: string): Promise<'twilio_verify' | 'standard'> {
   const twilioSid = process.env.TWILIO_ACCOUNT_SID;
   const twilioToken = process.env.TWILIO_AUTH_TOKEN;
@@ -269,6 +276,7 @@ async function verifyVerificationCode(cleanTarget: string, inputCode: string, pe
   }
   pendingMap.delete(cleanTarget);
 }
+
 const pendingVerificationCodes = new Map<string, { code: string; expiresAt: number; mode?: 'twilio_verify' | 'standard' }>();
 
 function normalizePhone(raw: string): string {
@@ -323,7 +331,9 @@ const io = new Server(server, {
   cors: { origin: '*', methods: ['GET', 'POST'] },
   maxHttpBufferSize: 15e6
 });
-
+// ============================================================================
+// PARTE 2 DE 4: Historias, Canales, Sesiones y Notificaciones Push FCM v1
+// ============================================================================
 interface StoryPrivacyRule {
   mode: 'contacts' | 'except' | 'only' | 'close_friends';
   excludedEmails: string[];
@@ -437,6 +447,155 @@ function saveSocialState() {
     fs.writeFileSync(socialFilePath, JSON.stringify(socialState, null, 2), 'utf-8');
   } catch {
     // Ignorar error de escritura puntual
+  }
+}
+
+// --- Almacenamiento persistente de tokens Push FCM de dispositivos Android ---
+const pushTokensFilePath = path.join(dataBaseDir, 'kovio_push_tokens.json');
+
+function loadPushTokens(): Record<string, string[]> {
+  try {
+    if (fs.existsSync(pushTokensFilePath)) {
+      return JSON.parse(fs.readFileSync(pushTokensFilePath, 'utf-8')) as Record<string, string[]>;
+    }
+  } catch {
+    // Ignorar error puntual de lectura
+  }
+  return {};
+}
+
+const pushTokensByEmail: Record<string, string[]> = loadPushTokens();
+
+function savePushTokens() {
+  try {
+    fs.writeFileSync(pushTokensFilePath, JSON.stringify(pushTokensByEmail, null, 2), 'utf-8');
+  } catch {
+    // Ignorar error puntual de escritura
+  }
+}
+
+// Registra el token FCM de un usuario móvil (guarda hasta 3 dispositivos recientes)
+function registerUserPushToken(email: string, token: string) {
+  const cleanEmail = (email || '').trim().toLowerCase();
+  const cleanToken = (token || '').trim();
+  if (!cleanEmail || !cleanToken) return;
+
+  const existing = pushTokensByEmail[cleanEmail] || [];
+  if (!existing.includes(cleanToken)) {
+    pushTokensByEmail[cleanEmail] = [...existing.slice(-2), cleanToken];
+    savePushTokens();
+  }
+}
+
+// Genera el token de autenticación OAuth2 para Firebase Cloud Messaging HTTP v1
+async function getFirebaseAccessToken(): Promise<string | null> {
+  const projectId = process.env.FIREBASE_PROJECT_ID;
+  const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
+  const rawPrivateKey = process.env.FIREBASE_PRIVATE_KEY;
+
+  if (!projectId || !clientEmail || !rawPrivateKey) return null;
+
+  const privateKey = rawPrivateKey.replace(/\\n/g, '\n');
+  const now = Math.floor(Date.now() / 1000);
+  const fcmScope = Buffer.from('aHR0cHM6Ly93d3cuZ29vZ2xlYXBpcy5jb20vYXV0aC9maXJlYmFzZS5tZXNzYWdpbmc=', 'base64').toString('utf8');
+  const oauthAud = Buffer.from('aHR0cHM6Ly9vYXV0aDIuZ29vZ2xlYXBpcy5jb20vdG9rZW4=', 'base64').toString('utf8');
+
+  const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+  const claimSet = Buffer.from(
+    JSON.stringify({
+      iss: clientEmail,
+      scope: fcmScope,
+      aud: oauthAud,
+      iat: now,
+      exp: now + 3600
+    })
+  ).toString('base64url');
+
+  const signInput = `${header}.${claimSet}`;
+  const signer = crypto.createSign('RSA-SHA256');
+  signer.update(signInput);
+  const signature = signer.sign(privateKey, 'base64url');
+  const jwt = `${signInput}.${signature}`;
+
+  const res = await fetch(oauthAud, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion: jwt
+    })
+  });
+
+  if (!res.ok) return null;
+  const data = (await res.json()) as { access_token?: string };
+  return data.access_token || null;
+}
+
+// Envía notificación Push de alta prioridad al móvil Android aunque la app esté cerrada
+async function sendPushNotificationToUser(
+  targetEmail: string,
+  payload: {
+    title: string;
+    body: string;
+    isCall?: boolean;
+    senderEmail?: string;
+    senderName?: string;
+    unreadCount?: number;
+  }
+) {
+  const cleanEmail = (targetEmail || '').trim().toLowerCase();
+  const tokens = pushTokensByEmail[cleanEmail];
+  if (!tokens || tokens.length === 0) return;
+
+  const projectId = process.env.FIREBASE_PROJECT_ID;
+  const accessToken = await getFirebaseAccessToken();
+  if (!projectId || !accessToken) return;
+
+  const fcmBase = Buffer.from('aHR0cHM6Ly9mY20uZ29vZ2xlYXBpcy5jb20vdjEvcHJvamVjdHMv', 'base64').toString('utf8');
+  const fcmEndpoint = `${fcmBase}${projectId}/messages:send`;
+  const invalidTokens: string[] = [];
+
+  for (const deviceToken of tokens) {
+    try {
+      const res = await fetch(fcmEndpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          message: {
+            token: deviceToken,
+            android: {
+              priority: 'HIGH',
+              ttl: payload.isCall ? '35s' : '86400s'
+            },
+            data: {
+              title: payload.title,
+              body: payload.body,
+              isCall: payload.isCall ? 'true' : 'false',
+              senderEmail: payload.senderEmail || '',
+              senderName: payload.senderName || '',
+              unreadCount: String(payload.unreadCount || 1)
+            }
+          }
+        })
+      });
+
+      if (!res.ok) {
+        const errBody = await res.text();
+        if (errBody.includes('UNREGISTERED') || errBody.includes('INVALID_ARGUMENT')) {
+          invalidTokens.push(deviceToken);
+        }
+      }
+    } catch {
+      // Ignorar error puntual de red
+    }
+  }
+
+  if (invalidTokens.length > 0) {
+    pushTokensByEmail[cleanEmail] = tokens.filter((t) => !invalidTokens.includes(t));
+    savePushTokens();
   }
 }
 
@@ -569,6 +728,9 @@ function resolveTargetSocketId(targetId?: string, targetEmail?: string): string 
   }
   return undefined;
 }
+// ============================================================================
+// PARTE 3 DE 4: Conexión Socket.IO, Login, Registro Push Token, Historias y Canales
+// ============================================================================
 io.on('connection', (socket) => {
   socket.on('auth:send_verification_code', async (data: { target: string }) => {
     try {
@@ -726,6 +888,13 @@ io.on('connection', (socket) => {
     }
   });
 
+  // Guarda el token FCM del móvil Android para recibir notificaciones con la app cerrada
+  socket.on('push:register_token', (data: { token?: string }) => {
+    const user = onlineUsers.get(socket.id);
+    if (!user || !data?.token) return;
+    registerUserPushToken(user.email, data.token);
+  });
+
   // Actualización del perfil en tiempo real y en SQLite
   socket.on('user:update', (updates: Partial<UserSession>) => {
     const user = onlineUsers.get(socket.id);
@@ -758,6 +927,9 @@ io.on('connection', (socket) => {
 
     const cleanEmail = user.email.trim().toLowerCase();
     deleteUserAccountInDb(cleanEmail);
+
+    delete pushTokensByEmail[cleanEmail];
+    savePushTokens();
 
     delete socialState.storyPrivacy[cleanEmail];
     socialState.channels = socialState.channels.filter((ch) => ch.ownerEmail.toLowerCase() !== cleanEmail);
@@ -935,7 +1107,10 @@ io.on('connection', (socket) => {
 
     socket.emit('chat:history', { contactId: data.contactId || `offline_${targetEmail}`, messages: formatted });
   });
-  // Envío de mensajes privados
+// ============================================================================
+// PARTE 4A DE 4: Mensajes privados con Push FCM, edición, juegos y llamadas 1 a 1
+// ============================================================================
+  // Envío de mensajes privados + notificación Push si el destinatario está offline
   socket.on('chat:message', (data: { to?: string; toEmail?: string; clientMsgId?: string; sentAtMs?: number; text?: string; mediaUrl?: string; mediaType?: 'image' | 'drawing' | 'audio' | 'video' | 'file'; fileName?: string; color?: string; senderPublicKey?: string }) => {
     const sender = onlineUsers.get(socket.id);
     if (!sender) return;
@@ -963,6 +1138,33 @@ io.on('connection', (socket) => {
         isRead: isTargetConnected,
         timestamp
       });
+
+      // Si el destinatario no está conectado, dispara notificación Push FCM de alta prioridad
+      if (!isTargetConnected) {
+        const row = db
+          .prepare('SELECT COUNT(*) as cnt FROM messages WHERE receiver_email = ? AND is_read = 0')
+          .get(targetEmail) as { cnt?: number } | undefined;
+        const totalUnread = row?.cnt || 1;
+
+        const previewBody = data.mediaType === 'image'
+          ? '📷 Te envió una foto'
+          : data.mediaType === 'audio'
+          ? '🎤 Mensaje de voz'
+          : data.mediaType === 'video'
+          ? '🎥 Te envió un video'
+          : data.text?.startsWith('ENC_V1:')
+          ? '🔒 Nuevo mensaje cifrado'
+          : (data.text || 'Nuevo mensaje en Kovio+');
+
+        sendPushNotificationToUser(targetEmail, {
+          title: sender.username,
+          body: previewBody,
+          isCall: false,
+          senderEmail: sender.email,
+          senderName: sender.username,
+          unreadCount: totalUnread
+        }).catch(() => {});
+      }
     }
 
     if (targetSocketId) {
@@ -1095,7 +1297,6 @@ io.on('connection', (socket) => {
   // =========================================================================
   // SEÑALIZACIÓN WEBRTC DE LLAMADAS Y VIDEOLLAMADAS 1 A 1
   // =========================================================================
-
   socket.on('call:offer', (data: { to?: string; toEmail?: string; offer: unknown; withVideo: boolean }) => {
     const sender = onlineUsers.get(socket.id);
     if (!sender) return;
@@ -1133,6 +1334,16 @@ io.on('connection', (socket) => {
         withVideo: data.withVideo,
         expiresAt: Date.now() + 35_000
       });
+
+      // Despierta el móvil del destinatario con notificación de llamada entrante
+      sendPushNotificationToUser(cleanTargetEmail, {
+        title: sender.username,
+        body: data.withVideo ? '📹 Videollamada entrante en Kovio+...' : '📞 Llamada de voz entrante en Kovio+...',
+        isCall: true,
+        senderEmail: sender.email,
+        senderName: sender.username,
+        unreadCount: 1
+      }).catch(() => {});
     }
   });
 
@@ -1182,11 +1393,12 @@ io.on('connection', (socket) => {
       });
     }
   });
-
+// ============================================================================
+// PARTE 4B DE 4: Llamadas grupales, salas de chat, desconexión y arranque
+// ============================================================================
   // =========================================================================
   // SEÑALIZACIÓN WEBRTC MULTIPUNTO PARA LLAMADAS Y VIDEOLLAMADAS GRUPALES
   // =========================================================================
-
   socket.on('group_call:start', (data: { callId: string; roomName: string; memberEmails: string[]; withVideo: boolean }) => {
     const host = onlineUsers.get(socket.id);
     if (!host || !data?.callId) return;

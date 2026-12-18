@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "264958644352",
+    "project_id": "kovio-messenger",
+    "storage_bucket": "kovio-messenger.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:264958644352:android:eb82bdfb4ee1433f949665",
+        "android_client_info": {
+          "package_name": "com.kovio.messenger.debug"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDBc1EYhJCIYixhQg20clSypCLSNwl2ALc"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
