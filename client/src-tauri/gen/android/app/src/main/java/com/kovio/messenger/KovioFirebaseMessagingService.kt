@@ -19,8 +19,8 @@ import com.google.firebase.messaging.RemoteMessage
 
 /**
  * Servicio nativo de Firebase Cloud Messaging.
- * Despierta la pantalla de bloqueo aunque la app esté cerrada, despliega las
- * notificaciones en pantalla de bloqueo y actualiza el globo rojo numérico en el icono.
+ * Despierta la pantalla de bloqueo aunque la app esté cerrada, despliega cada mensaje
+ * o llamada y suma +1 en el globo rojo numérico del icono por cada evento recibido.
  */
 class KovioFirebaseMessagingService : FirebaseMessagingService() {
 
@@ -42,16 +42,14 @@ class KovioFirebaseMessagingService : FirebaseMessagingService() {
 
     val data = message.data
     val title = data["title"] ?: message.notification?.title ?: "Kovio+ Messenger"
-    val body = data["body"] ?: message.notification?.body ?: "Tienes un mensaje nuevo"
+    val body = data["body"] ?: message.notification?.body ?: "Tienes una notificación nueva"
     val isCall = data["isCall"] == "true"
 
+    // Suma +1 acumulativo por cada mensaje, llamada o llamada perdida recibida
     val prefs = getSharedPreferences("kovio_prefs", Context.MODE_PRIVATE)
-    val serverCount = data["unreadCount"]?.toIntOrNull()
-    val nextCount = if (serverCount != null && serverCount > 0) {
-      serverCount
-    } else {
-      (prefs.getInt("pending_unread_count", 0) + 1).coerceAtLeast(1)
-    }
+    val localAccumulated = prefs.getInt("pending_unread_count", 0) + 1
+    val serverCount = data["unreadCount"]?.toIntOrNull() ?: 0
+    val nextCount = maxOf(localAccumulated, serverCount, 1)
     prefs.edit().putInt("pending_unread_count", nextCount).apply()
 
     ensureChannelsExist()
@@ -153,19 +151,21 @@ class KovioFirebaseMessagingService : FirebaseMessagingService() {
     }
   }
 
-  private fun showLockscreenNotification(title: String, body: String, isCall: Boolean, count: Int) {
+  private fun showLockscreenNotification(title: String, body: String, isCall: Boolean, totalCount: Int) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
       ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
     ) {
       return
     }
 
+    val uniqueNotifId = (System.currentTimeMillis() and 0x0fffffff).toInt() + 10000
+
     val openIntent = Intent(this, MainActivity::class.java).apply {
       flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
     }
     val pendingIntent = PendingIntent.getActivity(
       this,
-      if (isCall) 202 else (title.hashCode() and 0x7fffffff),
+      if (isCall) 202 else uniqueNotifId,
       openIntent,
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
@@ -178,7 +178,7 @@ class KovioFirebaseMessagingService : FirebaseMessagingService() {
         .setContentTitle(title)
         .setContentText(body)
         .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-        .setNumber(count)
+        .setNumber(totalCount)
         .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
         .setPriority(NotificationCompat.PRIORITY_MAX)
         .setDefaults(NotificationCompat.DEFAULT_ALL)
@@ -191,7 +191,7 @@ class KovioFirebaseMessagingService : FirebaseMessagingService() {
 
       val callNotif = callBuilder.build()
       callNotif.flags = callNotif.flags or Notification.FLAG_INSISTENT
-      injectMiuiBadgeCount(callNotif, count)
+      injectMiuiBadgeCount(callNotif, totalCount)
       nm.notify(MainActivity.CALL_NOTIF_ID, callNotif)
 
       try {
@@ -201,14 +201,13 @@ class KovioFirebaseMessagingService : FirebaseMessagingService() {
       return
     }
 
-    val chatNotifId = 9000 + (title.hashCode() and 0x0fff)
-
+    // 1. Cada mensaje o llamada perdida crea su propia tarjeta desplegable en pantalla de bloqueo
     val msgNotif = NotificationCompat.Builder(this, MainActivity.MSG_CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle(title)
       .setContentText(body)
       .setStyle(NotificationCompat.BigTextStyle().bigText(body).setBigContentTitle(title))
-      .setNumber(1)
+      .setNumber(totalCount)
       .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
       .setPriority(NotificationCompat.PRIORITY_MAX)
       .setDefaults(NotificationCompat.DEFAULT_ALL)
@@ -220,19 +219,20 @@ class KovioFirebaseMessagingService : FirebaseMessagingService() {
       .setContentIntent(pendingIntent)
       .build()
 
-    injectMiuiBadgeCount(msgNotif, 1)
-    nm.notify(chatNotifId, msgNotif)
+    injectMiuiBadgeCount(msgNotif, totalCount)
+    nm.notify(uniqueNotifId, msgNotif)
 
+    // 2. Resumen de grupo con el total acumulado (1, 2, 3...) para el globo rojo en MIUI / HyperOS / Android
     val summaryNotif = NotificationCompat.Builder(this, MainActivity.MSG_CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle("Kovio+ Messenger")
-      .setContentText("Tienes $count mensaje(s) sin leer")
+      .setContentText("Tienes $totalCount notificación(es) sin leer")
       .setStyle(
         NotificationCompat.InboxStyle()
           .addLine("$title: $body")
-          .setBigContentTitle("Kovio+ ($count mensajes)")
+          .setBigContentTitle("Kovio+ ($totalCount notificaciones)")
       )
-      .setNumber(count)
+      .setNumber(totalCount)
       .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
       .setPriority(NotificationCompat.PRIORITY_HIGH)
       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -243,7 +243,7 @@ class KovioFirebaseMessagingService : FirebaseMessagingService() {
       .setContentIntent(pendingIntent)
       .build()
 
-    injectMiuiBadgeCount(summaryNotif, count)
+    injectMiuiBadgeCount(summaryNotif, totalCount)
     nm.notify(SUMMARY_NOTIF_ID, summaryNotif)
   }
 }

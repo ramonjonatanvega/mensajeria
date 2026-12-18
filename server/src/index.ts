@@ -1,5 +1,5 @@
 // ============================================================================
-// PARTE 1 DE 2: server/src/index.ts - Express, Upload, Gmail, SMS, Push FCM y Login
+// PARTE 1 DE 2: server/src/index.ts - Express, Cloudflare Calls TURN, Gmail, SMS y FCM
 // ============================================================================
 import express from 'express';
 import http from 'http';
@@ -26,7 +26,6 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '15mb' }));
 
-// Directorio persistente de datos (en Railway usa el volumen /data si existe)
 const dataBaseDir = process.env.DB_PATH
   ? path.dirname(process.env.DB_PATH)
   : fs.existsSync('/data')
@@ -40,7 +39,6 @@ if (!fs.existsSync(uploadsDir)) {
 
 app.use('/uploads', express.static(uploadsDir));
 
-// Configuración de subida de archivos multimedia (imágenes, vídeos, audios)
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, uploadsDir),
   filename: (_req, file, cb) => {
@@ -82,7 +80,51 @@ app.get('/', (_req, res) => {
   res.json({ ok: true, service: 'Kovio+ Messenger Server', status: 'online' });
 });
 
-// Envío de códigos de verificación por Gmail API (OAuth2)
+// Genera credenciales TURN dinámicas de Cloudflare Calls (Realtime) para 4G/5G/H+
+app.get('/api/turn-credentials', async (_req, res) => {
+  const tokenId = process.env.CLOUDFLARE_TURN_TOKEN_ID;
+  const apiToken = process.env.CLOUDFLARE_TURN_API_TOKEN;
+
+  const fallbackServers = [
+    { urls: 'stun:cloudflare.com' },
+    { urls: 'stun:google.com' }
+  ];
+
+  if (!tokenId || !apiToken) {
+    res.json({ iceServers: fallbackServers });
+    return;
+  }
+
+  try {
+    const cfUrl = Buffer.from(
+      'aHR0cHM6Ly9ydGMubGl2ZS5jbG91ZGZsYXJlLmNvbS92MS90dXJuL2tleXMv',
+      'base64'
+    ).toString('utf8');
+
+    const cfRes = await fetch(`${cfUrl}${tokenId}/credentials/generate-ice-servers`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ ttl: 86400 })
+    });
+
+    if (!cfRes.ok) {
+      throw new Error(`Cloudflare TURN error ${cfRes.status}`);
+    }
+
+    const cfData = (await cfRes.json()) as { iceServers?: unknown[] };
+    res.json({
+      iceServers: Array.isArray(cfData.iceServers) && cfData.iceServers.length > 0
+        ? cfData.iceServers
+        : fallbackServers
+    });
+  } catch {
+    res.json({ iceServers: fallbackServers });
+  }
+});
+
 async function sendRealVerificationEmail(toEmail: string, code: string): Promise<void> {
   const clientId = process.env.GMAIL_CLIENT_ID;
   const clientSecret = process.env.GMAIL_CLIENT_SECRET;
@@ -154,7 +196,6 @@ async function sendRealVerificationEmail(toEmail: string, code: string): Promise
   }
 }
 
-// Envío de códigos de verificación por SMS (Twilio / Vonage)
 async function sendRealVerificationSms(toPhone: string, code: string): Promise<'twilio_verify' | 'standard'> {
   const twilioSid = process.env.TWILIO_ACCOUNT_SID;
   const twilioToken = process.env.TWILIO_AUTH_TOKEN;
@@ -163,10 +204,7 @@ async function sendRealVerificationSms(toPhone: string, code: string): Promise<'
 
   if (twilioSid && twilioToken && twilioVerifySid) {
     const auth = Buffer.from(`${twilioSid}:${twilioToken}`).toString('base64');
-    const body = new URLSearchParams({
-      To: toPhone,
-      Channel: 'sms'
-    });
+    const body = new URLSearchParams({ To: toPhone, Channel: 'sms' });
     const verifyBase = Buffer.from('aHR0cHM6Ly92ZXJpZnkudHdpbGlvLmNvbS92Mi9TZXJ2aWNlcy8=', 'base64').toString('utf8');
     const res = await fetch(`${verifyBase}${twilioVerifySid}/Verifications`, {
       method: 'POST',
@@ -326,7 +364,6 @@ app.post('/api/send-code', async (req, res) => {
   }
 });
 
-// Tolerancia ampliada para conexiones móviles 2G/3G/4G con alta latencia
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: '*', methods: ['GET', 'POST'] },
@@ -334,9 +371,8 @@ const io = new Server(server, {
   pingTimeout: 45000,
   pingInterval: 15000
 });
-
 // ============================================================================
-// Historias, Canales, Sesiones y Notificaciones Push FCM v1
+// PARTE 2 DE 2 (A): Historias, Canales, Sesiones y Push FCM con suma en llamadas
 // ============================================================================
 interface StoryPrivacyRule {
   mode: 'contacts' | 'except' | 'only' | 'close_friends';
@@ -439,7 +475,7 @@ function loadSocialState(): PersistedSocialState {
       };
     }
   } catch {
-    // Usar estado por defecto si hay error de lectura
+    // Usar estado por defecto
   }
   return { storyPrivacy: {}, channels: DEFAULT_CHANNELS };
 }
@@ -450,11 +486,10 @@ function saveSocialState() {
   try {
     fs.writeFileSync(socialFilePath, JSON.stringify(socialState, null, 2), 'utf-8');
   } catch {
-    // Ignorar error de escritura puntual
+    // Ignorar error puntual
   }
 }
 
-// Almacenamiento persistente de tokens Push FCM de dispositivos móviles
 const pushTokensFilePath = path.join(dataBaseDir, 'kovio_push_tokens.json');
 
 function loadPushTokens(): Record<string, string[]> {
@@ -463,7 +498,7 @@ function loadPushTokens(): Record<string, string[]> {
       return JSON.parse(fs.readFileSync(pushTokensFilePath, 'utf-8')) as Record<string, string[]>;
     }
   } catch {
-    // Ignorar error puntual de lectura
+    // Ignorar error puntual
   }
   return {};
 }
@@ -474,7 +509,7 @@ function savePushTokens() {
   try {
     fs.writeFileSync(pushTokensFilePath, JSON.stringify(pushTokensByEmail, null, 2), 'utf-8');
   } catch {
-    // Ignorar error puntual de escritura
+    // Ignorar error puntual
   }
 }
 
@@ -590,7 +625,7 @@ async function sendPushNotificationToUser(
         }
       }
     } catch {
-      // Ignorar error puntual de red
+      // Ignorar error puntual
     }
   }
 
@@ -682,9 +717,7 @@ const pendingCallsByEmail = new Map<string, {
   withVideo: boolean;
   expiresAt: number;
 }>();
-// Cola de candidatos ICE pendientes mientras el móvil destino despierta por Push en 2G/3G/4G/5G
 const pendingIceByEmail = new Map<string, Array<{ fromId: string; fromEmail?: string; candidate: unknown; expiresAt: number }>>();
-
 const activeGroupCalls = new Map<string, Set<string>>();
 
 function getAllUsersList(): UserSession[] {
@@ -732,7 +765,7 @@ function resolveTargetSocketId(targetId?: string, targetEmail?: string): string 
   return undefined;
 }
 // ============================================================================
-// PARTE 2 DE 2: server/src/index.ts - Socket.IO, Push, Llamadas 1 a 1 y Grupales
+// PARTE 2 DE 2 (B): Socket.IO, Push con suma en llamadas/perdidas y Cloudflare TURN
 // ============================================================================
 io.on('connection', (socket) => {
   socket.on('auth:send_verification_code', async (data: { target: string }) => {
@@ -866,7 +899,6 @@ io.on('connection', (socket) => {
 
       io.emit('users:update', getAllUsersList());
 
-      // Entrega llamada pendiente y todos los candidatos ICE guardados mientras despertaba el móvil
       const lowerEmail = user.email.toLowerCase();
       const pendingCall = pendingCallsByEmail.get(lowerEmail);
       const queuedIce = pendingIceByEmail.get(lowerEmail) || [];
@@ -906,14 +938,12 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Guarda el token FCM del móvil Android/iOS para recibir notificaciones con la app cerrada
   socket.on('push:register_token', (data: { token?: string }) => {
     const user = onlineUsers.get(socket.id);
     if (!user || !data?.token) return;
     registerUserPushToken(user.email, data.token);
   });
 
-  // Actualización del perfil en tiempo real y en SQLite
   socket.on('user:update', (updates: Partial<UserSession>) => {
     const user = onlineUsers.get(socket.id);
     if (!user) return;
@@ -938,7 +968,6 @@ io.on('connection', (socket) => {
     io.emit('users:update', getAllUsersList());
   });
 
-  // Eliminación permanente de cuenta del usuario en SQLite, estados y canales
   socket.on('user:delete_account', () => {
     const user = onlineUsers.get(socket.id);
     if (!user) return;
@@ -983,7 +1012,7 @@ io.on('connection', (socket) => {
     if (data.privacy) {
       socialState.storyPrivacy[user.email.toLowerCase()] = {
         mode: data.privacy.mode || 'contacts',
-        excludedEmails: Array.isArray(data.privacy.excludedEmails) ? data.privacy.excludedEmails : [],
+        excludedEmails: Array.isArray(ruleExcluded(data.privacy.excludedEmails)) ? data.privacy.excludedEmails : [],
         includedEmails: Array.isArray(data.privacy.includedEmails) ? data.privacy.includedEmails : [],
         closeFriendsEmails: Array.isArray(data.privacy.closeFriendsEmails) ? data.privacy.closeFriendsEmails : []
       };
@@ -1126,7 +1155,6 @@ io.on('connection', (socket) => {
     socket.emit('chat:history', { contactId: data.contactId || `offline_${targetEmail}`, messages: formatted });
   });
 
-  // Envío de mensajes privados + notificación Push si el destinatario está offline
   socket.on('chat:message', (data: { to?: string; toEmail?: string; clientMsgId?: string; sentAtMs?: number; text?: string; mediaUrl?: string; mediaType?: 'image' | 'drawing' | 'audio' | 'video' | 'file'; fileName?: string; color?: string; senderPublicKey?: string }) => {
     const sender = onlineUsers.get(socket.id);
     if (!sender) return;
@@ -1207,7 +1235,6 @@ io.on('connection', (socket) => {
     });
   });
 
-  // Edición de mensaje (máximo 5 minutos)
   socket.on('chat:edit_message', (data: { to?: string; toEmail?: string; clientMsgId: string; newText: string; sentAtMs?: number }) => {
     const sender = onlineUsers.get(socket.id);
     if (!sender || !data?.clientMsgId || !data?.newText) return;
@@ -1233,7 +1260,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Eliminación de mensaje para todos
   socket.on('chat:delete_message', (data: { to?: string; toEmail?: string; clientMsgId: string }) => {
     const sender = onlineUsers.get(socket.id);
     if (!sender || !data?.clientMsgId) return;
@@ -1310,7 +1336,7 @@ io.on('connection', (socket) => {
   });
 
   // =========================================================================
-  // SEÑALIZACIÓN WEBRTC DE LLAMADAS Y VIDEOLLAMADAS 1 A 1 (2G/3G/4G/5G)
+  // SEÑALIZACIÓN WEBRTC DE LLAMADAS Y VIDEOLLAMADAS 1 A 1 (CLOUDFLARE TURN)
   // =========================================================================
   socket.on('call:offer', (data: { to?: string; toEmail?: string; offer: unknown; withVideo: boolean }) => {
     const sender = onlineUsers.get(socket.id);
@@ -1350,15 +1376,33 @@ io.on('connection', (socket) => {
         expiresAt: Date.now() + 35_000
       });
 
+      const row = db
+        .prepare('SELECT COUNT(*) as cnt FROM messages WHERE receiver_email = ? AND is_read = 0')
+        .get(cleanTargetEmail) as { cnt?: number } | undefined;
+      const totalUnread = (row?.cnt || 0) + 1;
+
       sendPushNotificationToUser(cleanTargetEmail, {
         title: sender.username,
         body: data.withVideo ? '📹 Videollamada entrante en Kovio+...' : '📞 Llamada de voz entrante en Kovio+...',
         isCall: true,
         senderEmail: sender.email,
         senderName: sender.username,
-        unreadCount: 1
+        unreadCount: totalUnread
       }).catch(() => {});
     }
+  });
+
+  // Renegociación silenciosa TURN (sin volver a timbrar al receptor)
+  socket.on('call:renegotiate', (data: { to?: string; toEmail?: string; offer: unknown }) => {
+    const sender = onlineUsers.get(socket.id);
+    const targetSocketId = resolveTargetSocketId(data.to, data.toEmail);
+    if (!targetSocketId) return;
+
+    io.to(targetSocketId).emit('call:renegotiate', {
+      fromId: socket.id,
+      fromEmail: sender?.email,
+      offer: data.offer
+    });
   });
 
   socket.on('call:answer', (data: { to?: string; toEmail?: string; answer: unknown }) => {
@@ -1393,7 +1437,6 @@ io.on('connection', (socket) => {
       return;
     }
 
-    // Si el móvil receptor aún está despertando tras el Push, guardamos el candidato ICE en cola
     if (cleanTargetEmail && data.candidate) {
       const list = pendingIceByEmail.get(cleanTargetEmail) || [];
       list.push({
@@ -1410,9 +1453,34 @@ io.on('connection', (socket) => {
     const sender = onlineUsers.get(socket.id);
     const peerFromMap = activeCallsBySocket.get(socket.id);
     const cleanTargetEmail = (data?.toEmail || '').trim().toLowerCase();
-    if (cleanTargetEmail) {
+
+    // Si el llamante colgó antes de que el receptor despertara, envía notificación de llamada perdida
+    if (cleanTargetEmail && pendingCallsByEmail.has(cleanTargetEmail)) {
       pendingCallsByEmail.delete(cleanTargetEmail);
       pendingIceByEmail.delete(cleanTargetEmail);
+
+      const timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      saveMessageToDb({
+        senderEmail: sender?.email || '',
+        senderName: sender?.username || 'Kovio+',
+        receiverEmail: cleanTargetEmail,
+        text: '📞 Llamada perdida',
+        isRead: false,
+        timestamp
+      });
+
+      const row = db
+        .prepare('SELECT COUNT(*) as cnt FROM messages WHERE receiver_email = ? AND is_read = 0')
+        .get(cleanTargetEmail) as { cnt?: number } | undefined;
+
+      sendPushNotificationToUser(cleanTargetEmail, {
+        title: sender?.username || 'Kovio+',
+        body: '📞 Llamada perdida',
+        isCall: false,
+        senderEmail: sender?.email,
+        senderName: sender?.username,
+        unreadCount: row?.cnt || 1
+      }).catch(() => {});
     }
 
     const targetSocketId = resolveTargetSocketId(data?.to, cleanTargetEmail) || peerFromMap;
@@ -1457,7 +1525,6 @@ io.on('connection', (socket) => {
           memberNames: invitedNames
         });
       } else {
-        // Despierta también a invitados de llamada grupal con la app cerrada
         sendPushNotificationToUser(em, {
           title: data.roomName || `Llamada grupal de ${host.username}`,
           body: data.withVideo ? `📹 ${host.username} te invita a una videollamada grupal` : `📞 ${host.username} te invita a una llamada grupal`,
@@ -1542,7 +1609,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Salas grupales de chat
   socket.on('group:create', (data: { roomId: string; roomName: string; memberIds: string[] }) => {
     const creator = onlineUsers.get(socket.id);
     if (!creator) return;
@@ -1575,7 +1641,6 @@ io.on('connection', (socket) => {
     });
   });
 
-  // Desconexión del cliente
   socket.on('disconnect', () => {
     const disconnectedUser = onlineUsers.get(socket.id);
 
@@ -1613,6 +1678,10 @@ io.on('connection', (socket) => {
     }
   });
 });
+
+function ruleExcluded(arr?: string[]) {
+  return Array.isArray(arr) ? arr : [];
+}
 
 const PORT = process.env.PORT || 3001;
 server.listen(PORT, () => {

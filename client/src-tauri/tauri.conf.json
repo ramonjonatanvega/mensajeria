@@ -1,7 +1,7 @@
-{
+﻿{
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Live Messenger Reborn",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "identifier": "com.kovio.messenger",
   "build": {
     "frontendDist": "../dist",
@@ -49,4 +49,5 @@
     }
   }
 }
+
 

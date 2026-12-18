@@ -1,5 +1,5 @@
 // ============================================================================
-// PARTE 1 DE 2: GroupCallPanel.tsx - STUN/TURN 4G/5G, enrutamiento de audio y tarjetas
+// PARTE 1 DE 2: GroupCallPanel.tsx - Cloudflare Calls TURN, Altavoz y tarjetas
 // ============================================================================
 import { useEffect, useRef, useState } from 'react';
 import { PhoneOff, Mic, MicOff, Video, VideoOff, Volume2, VolumeX, Users, ShieldCheck } from 'lucide-react';
@@ -22,14 +22,14 @@ interface GroupCallPanelProps {
   onEndGroupCall: () => void;
 }
 
-// Formatea el tiempo transcurrido en MM:SS
+const RAILWAY_URL = atob('aHR0cHM6Ly9tZW5zYWplcmlhLXByb2R1Y3Rpb24tZGE3ODM5MDYudXAucmFpbHdheS5hcHA=');
+
 function formatDuration(seconds: number): string {
   const mins = Math.floor(seconds / 60);
   const secs = seconds % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-// Aplica modo altavoz o auricular en Android/iOS nativo y escritorio
 function applyGroupAudioRouting(speakerEnabled: boolean) {
   try {
     if (window.KovioNative && typeof window.KovioNative.setSpeakerphone === 'function') {
@@ -67,35 +67,35 @@ function applyGroupAudioRouting(speakerEnabled: boolean) {
   }
 }
 
-// Configuración STUN + TURN para atravesar redes móviles 2G/3G/4G/5G en llamadas grupales
-function buildGroupIceConfiguration(forceRelay = false): RTCConfiguration {
-  const TURN_USER = import.meta.env.VITE_TURN_USER || 'e8c8f8ca6e912973193d6bec';
-  const TURN_CRED = import.meta.env.VITE_TURN_CRED || 'zoc6zYBVvfUuZEzl';
+// Obtiene credenciales STUN/TURN efímeras de Cloudflare Calls desde tu servidor
+async function fetchGroupCloudflareIce(forceRelay = false): Promise<RTCConfiguration> {
+  let iceServers: RTCIceServer[] = [
+    { urls: 'stun:cloudflare.com' },
+    { urls: 'stun:google.com' }
+  ];
+
+  try {
+    const serverUrl = import.meta.env.VITE_SERVER_URL || RAILWAY_URL;
+    const res = await fetch(`${serverUrl}/api/turn-credentials`);
+    if (res.ok) {
+      const data = (await res.json()) as { iceServers?: RTCIceServer[] };
+      if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+        iceServers = data.iceServers;
+      }
+    }
+  } catch {
+    // Mantener STUN de respaldo si falla la petición puntual
+  }
 
   return {
     iceCandidatePoolSize: 8,
     iceTransportPolicy: forceRelay ? 'relay' : 'all',
     bundlePolicy: 'max-bundle',
     rtcpMuxPolicy: 'require',
-    iceServers: [
-      { urls: 'stun:google.com' },
-      { urls: 'stun:google.com' },
-      { urls: 'stun:stun.relay.metered.ca:80' },
-      {
-        urls: [
-          'turn:standard.relay.metered.ca:80',
-          'turn:standard.relay.metered.ca:80?transport=tcp',
-          'turn:standard.relay.metered.ca:443',
-          'turns:standard.relay.metered.ca:443?transport=tcp'
-        ],
-        username: TURN_USER,
-        credential: TURN_CRED
-      }
-    ]
+    iceServers
   };
 }
 
-// Tarjeta individual de cada participante remoto con audio activo en WebView
 function RemoteParticipantTile({
   participant,
   withVideo,
@@ -130,7 +130,6 @@ function RemoteParticipantTile({
 
   return (
     <div className="relative rounded-3xl overflow-hidden bg-gradient-to-b from-[#0e3454] to-[#081d30] border border-white/20 shadow-xl flex flex-col items-center justify-center p-4 min-h-[165px]">
-      {/* sr-only evita que Android/iOS WebView suspenda el audio del participante */}
       <audio ref={audioRef} autoPlay playsInline className="sr-only" />
 
       {hasVideoTrack ? (
@@ -161,7 +160,7 @@ function RemoteParticipantTile({
   );
 }
 // ============================================================================
-// PARTE 2 DE 2: GroupCallPanel.tsx - WebRTC grupal 4G/5G, Altavoz e interfaz Kovio+
+// PARTE 2 DE 2: GroupCallPanel.tsx - WebRTC grupal Cloudflare TURN e interfaz
 // ============================================================================
 export function GroupCallPanel({
   socket,
@@ -176,17 +175,16 @@ export function GroupCallPanel({
   const localStreamRef = useRef<MediaStream | null>(null);
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+  const iceConfigRef = useRef<RTCConfiguration | null>(null);
   const hasEndedRef = useRef(false);
   const onEndRef = useRef(onEndGroupCall);
 
   const [participants, setParticipants] = useState<GroupCallParticipant[]>([]);
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(withVideo);
-  // Altavoz activado por defecto en videollamada grupal y en auricular en llamada grupal de voz
   const [speakerOn, setSpeakerOn] = useState(withVideo);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
-  // Sincroniza el enrutamiento de audio cuando cambia el estado del altavoz
   useEffect(() => {
     applyGroupAudioRouting(speakerOn);
   }, [speakerOn]);
@@ -202,7 +200,6 @@ export function GroupCallPanel({
     return () => window.clearInterval(timer);
   }, []);
 
-  // Libera micrófono, cámara, altavoz y conexiones P2P al salir de la sala
   const cleanupGroupCall = () => {
     try {
       window.KovioNative?.setSpeakerphone?.(false);
@@ -233,14 +230,21 @@ export function GroupCallPanel({
     if (!socket || !callId) return;
     hasEndedRef.current = false;
 
-    // Crea una conexión WebRTC con soporte STUN + TURN para cada participante
     const createPeerConnection = (peerId: string, peerName: string, peerAvatar: string) => {
       const existing = peersRef.current.get(peerId);
       if (existing && existing.signalingState !== 'closed') {
         return existing;
       }
 
-      const pc = new RTCPeerConnection(buildGroupIceConfiguration(false));
+      const config = iceConfigRef.current || {
+        iceCandidatePoolSize: 8,
+        iceServers: [
+          { urls: 'stun:cloudflare.com' },
+          { urls: 'stun:google.com' }
+        ]
+      };
+
+      const pc = new RTCPeerConnection(config);
       peersRef.current.set(peerId, pc);
 
       if (localStreamRef.current) {
@@ -278,11 +282,10 @@ export function GroupCallPanel({
         });
       };
 
-      // Si falla la conexión directa por 3G/4G/5G, reintenta forzando túnel TURN
       pc.oniceconnectionstatechange = async () => {
-        if (pc.iceConnectionState === 'failed' && pc.signalingState === 'stable') {
+        if (pc.iceConnectionState === 'failed' && pc.signalingState === 'stable' && iceConfigRef.current) {
           try {
-            pc.setConfiguration(buildGroupIceConfiguration(true));
+            pc.setConfiguration({ ...iceConfigRef.current, iceTransportPolicy: 'relay' });
             const restartOffer = await pc.createOffer({ iceRestart: true });
             await pc.setLocalDescription(restartOffer);
             socket.emit('group_call:offer', {
@@ -292,7 +295,7 @@ export function GroupCallPanel({
               withVideo
             });
           } catch {
-            // Ignorar si se desconectó
+            // Ignorar
           }
         }
       };
@@ -343,7 +346,7 @@ export function GroupCallPanel({
           withVideo
         });
       } catch {
-        // Ignorar error puntual
+        // Ignorar
       }
     };
 
@@ -408,6 +411,9 @@ export function GroupCallPanel({
     socket.on('group_call:peer_left', handlePeerLeft);
 
     const initLocalAndJoin = async () => {
+      iceConfigRef.current = await fetchGroupCloudflareIce(false);
+      if (hasEndedRef.current) return;
+
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -471,7 +477,6 @@ export function GroupCallPanel({
     setCamOn(!camOn);
   };
 
-  // Alterna entre altavoz externo y auricular interno en llamadas y videollamadas grupales
   const toggleSpeaker = () => {
     const nextState = !speakerOn;
     setSpeakerOn(nextState);
@@ -491,7 +496,6 @@ export function GroupCallPanel({
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col justify-between bg-gradient-to-b from-[#07192c] via-[#0c2d48] to-[#081b2e] text-white p-4 sm:p-6 select-none overflow-hidden">
-      {/* Cabecera de llamada grupal */}
       <div className="flex flex-col items-center text-center pt-2">
         <div className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-white/12 border border-white/20 text-xs font-bold text-sky-200 mb-2 backdrop-blur-md">
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
@@ -505,9 +509,7 @@ export function GroupCallPanel({
         </p>
       </div>
 
-      {/* Mosaico de participantes (Tú + contactos unidos) */}
       <div className="my-auto py-3 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 gap-3 max-w-4xl w-full mx-auto">
-        {/* Mi tarjeta */}
         <div className="relative rounded-3xl overflow-hidden bg-gradient-to-b from-[#113d63] to-[#0a253d] border-2 border-emerald-400/50 shadow-xl flex flex-col items-center justify-center p-4 min-h-[165px]">
           {withVideo ? (
             <video
@@ -536,7 +538,6 @@ export function GroupCallPanel({
           </div>
         </div>
 
-        {/* Tarjetas de los demás participantes */}
         {participants.map((p) => (
           <RemoteParticipantTile
             key={p.peerId}
@@ -553,10 +554,8 @@ export function GroupCallPanel({
         )}
       </div>
 
-      {/* Barra inferior de controles (Altavoz, Micrófono, Cámara y Colgar) */}
       <div className="pb-3 flex flex-col items-center">
         <div className="flex items-center justify-center gap-4 sm:gap-5 px-5 py-3.5 rounded-[32px] bg-white/14 backdrop-blur-xl border border-white/25 shadow-[0_12px_35px_rgba(0,0,0,0.45)]">
-          {/* Botón de ALTAVOZ */}
           <div className="flex flex-col items-center gap-1">
             <button
               type="button"
@@ -574,7 +573,6 @@ export function GroupCallPanel({
             <span className="text-[10px] font-bold text-sky-100">Altavoz</span>
           </div>
 
-          {/* Botón de MICRÓFONO */}
           <div className="flex flex-col items-center gap-1">
             <button
               type="button"
@@ -590,7 +588,6 @@ export function GroupCallPanel({
             <span className="text-[10px] font-bold text-sky-100">{micOn ? 'Silenciar' : 'Activado'}</span>
           </div>
 
-          {/* Botón de CÁMARA */}
           {withVideo && (
             <div className="flex flex-col items-center gap-1">
               <button
@@ -608,7 +605,6 @@ export function GroupCallPanel({
             </div>
           )}
 
-          {/* Botón de COLGAR */}
           <div className="flex flex-col items-center gap-1">
             <button
               type="button"

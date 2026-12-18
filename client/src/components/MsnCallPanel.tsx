@@ -1,5 +1,5 @@
 // ============================================================================
-// PARTE 1 DE 2: MsnCallPanel.tsx - Importaciones, STUN/TURN 4G/5G y limpieza
+// PARTE 1 DE 2: MsnCallPanel.tsx - Cloudflare Calls TURN, Altavoz y limpieza
 // ============================================================================
 import { useEffect, useRef, useState } from 'react';
 import { PhoneOff, Mic, MicOff, Video, VideoOff, Volume2, VolumeX, ShieldCheck } from 'lucide-react';
@@ -17,6 +17,8 @@ interface MsnCallPanelProps {
   onEndCall: () => void;
 }
 
+const RAILWAY_URL = atob('aHR0cHM6Ly9tZW5zYWplcmlhLXByb2R1Y3Rpb24tZGE3ODM5MDYudXAucmFpbHdheS5hcHA=');
+
 // Formatea los segundos transcurridos de la llamada en formato MM:SS
 function formatCallDuration(seconds: number): string {
   const mins = Math.floor(seconds / 60);
@@ -30,7 +32,6 @@ function applyAudioOutputRouting(
   audioEl: HTMLAudioElement | null,
   videoEl: HTMLVideoElement | null
 ) {
-  // 1. Puente nativo Android (Kotlin AudioManager) / iOS (AVAudioSession)
   try {
     if (window.KovioNative && typeof window.KovioNative.setSpeakerphone === 'function') {
       window.KovioNative.setSpeakerphone(speakerEnabled);
@@ -39,7 +40,6 @@ function applyAudioOutputRouting(
     // Ignorar fuera de app móvil nativa
   }
 
-  // 2. Respaldo para navegadores / WebView modernos con setSinkId
   try {
     const mediaTargets = [audioEl, videoEl].filter(Boolean) as Array<
       HTMLMediaElement & { setSinkId?: (id: string) => Promise<void> }
@@ -68,35 +68,32 @@ function applyAudioOutputRouting(
   }
 }
 
-// Construye la configuración de servidores STUN (WiFi) y TURN (datos móviles 2G/3G/4G/5G)
-function buildIceConfiguration(forceRelay = false): RTCConfiguration {
-  // Credenciales TURN globales (Metered.ca) para atravesar NAT simétrico de operadoras móviles
-  const TURN_USER = import.meta.env.VITE_TURN_USER || 'e8c8f8ca6e912973193d6bec';
-  const TURN_CRED = import.meta.env.VITE_TURN_CRED || 'zoc6zYBVvfUuZEzl';
+// Obtiene credenciales STUN/TURN efímeras de Cloudflare Calls desde tu servidor Railway
+async function fetchCloudflareIceConfiguration(forceRelay = false): Promise<RTCConfiguration> {
+  let iceServers: RTCIceServer[] = [
+    { urls: 'stun:cloudflare.com' },
+    { urls: 'stun:google.com' }
+  ];
+
+  try {
+    const serverUrl = import.meta.env.VITE_SERVER_URL || RAILWAY_URL;
+    const res = await fetch(`${serverUrl}/api/turn-credentials`);
+    if (res.ok) {
+      const data = (await res.json()) as { iceServers?: RTCIceServer[] };
+      if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+        iceServers = data.iceServers;
+      }
+    }
+  } catch {
+    // Usar STUN de respaldo si falla la petición puntual
+  }
 
   return {
     iceCandidatePoolSize: 10,
-    // 'all' usa conexión directa en WiFi y TURN en 4G/5G; 'relay' fuerza TURN si la operadora bloquea P2P
     iceTransportPolicy: forceRelay ? 'relay' : 'all',
     bundlePolicy: 'max-bundle',
     rtcpMuxPolicy: 'require',
-    iceServers: [
-      // Servidores STUN reales para conexión rápida en red local / WiFi
-      { urls: 'stun:google.com' },
-      { urls: 'stun:google.com' },
-      { urls: 'stun:stun.relay.metered.ca:80' },
-      // Servidores TURN UDP, TCP y TLS (puerto 443) indispensables para móvil a móvil en 3G/4G/5G
-      {
-        urls: [
-          'turn:standard.relay.metered.ca:80',
-          'turn:standard.relay.metered.ca:80?transport=tcp',
-          'turn:standard.relay.metered.ca:443',
-          'turns:standard.relay.metered.ca:443?transport=tcp'
-        ],
-        username: TURN_USER,
-        credential: TURN_CRED
-      }
-    ]
+    iceServers
   };
 }
 
@@ -117,7 +114,6 @@ export function MsnCallPanel({
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
 
-  // Colas de candidatos ICE para evitar pérdidas en redes móviles lentas (2G/3G/4G)
   const pendingRemoteIceRef = useRef<RTCIceCandidateInit[]>([]);
   const pendingLocalIceRef = useRef<RTCIceCandidateInit[]>([]);
   const remoteAnsweredRef = useRef(false);
@@ -128,7 +124,6 @@ export function MsnCallPanel({
   const opponentIdRef = useRef(opponentId);
   const opponentEmailRef = useRef(opponentEmail);
 
-  // Controles de llamada: micrófono, cámara y ALTAVOZ (activado por defecto en videollamadas)
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(withVideo);
   const [speakerOn, setSpeakerOn] = useState(withVideo);
@@ -136,23 +131,19 @@ export function MsnCallPanel({
   const [isConnected, setIsConnected] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
-  // Sincroniza el enrutamiento de audio cada vez que el usuario pulsa el botón de Altavoz
   useEffect(() => {
     applyAudioOutputRouting(speakerOn, remoteAudioRef.current, remoteVideoRef.current);
   }, [speakerOn, isConnected]);
 
-  // Mantiene actualizada la referencia de cierre de llamada
   useEffect(() => {
     onEndCallRef.current = onEndCall;
   }, [onEndCall]);
 
-  // Mantiene actualizados el ID y correo del destinatario
   useEffect(() => {
     opponentIdRef.current = opponentId;
     opponentEmailRef.current = opponentEmail;
   }, [opponentId, opponentEmail]);
 
-  // Contador de duración de la llamada una vez conectada
   useEffect(() => {
     if (!isConnected) return;
     const timer = window.setInterval(() => {
@@ -161,9 +152,7 @@ export function MsnCallPanel({
     return () => window.clearInterval(timer);
   }, [isConnected]);
 
-  // Libera micrófono, cámara, altavoz y cierra la conexión WebRTC al colgar
   const cleanupMediaAndPeer = () => {
-    // Restaurar auricular normal al terminar la llamada
     try {
       window.KovioNative?.setSpeakerphone?.(false);
     } catch {
@@ -212,7 +201,7 @@ export function MsnCallPanel({
     remoteAnsweredRef.current = false;
   };
 // ============================================================================
-// PARTE 2 DE 2: MsnCallPanel.tsx - WebRTC 4G/5G, botón Altavoz e interfaz Kovio+
+// PARTE 2 DE 2: MsnCallPanel.tsx - WebRTC Cloudflare TURN, Altavoz y sin doble timbre
 // ============================================================================
   useEffect(() => {
     if (!socket) return;
@@ -220,27 +209,9 @@ export function MsnCallPanel({
     remoteAnsweredRef.current = !isCaller;
     relayFallbackUsedRef.current = false;
 
-    const pc = new RTCPeerConnection(buildIceConfiguration(false));
-    pcRef.current = pc;
+    let pc: RTCPeerConnection | null = null;
+    let cachedIceConfig: RTCConfiguration | null = null;
 
-    // Envía los candidatos ICE locales; si el otro móvil aún no ha contestado, los guarda en cola
-    // para que no se pierdan mientras suena el teléfono en redes 2G/3G/4G/5G.
-    pc.onicecandidate = (e) => {
-      if (e.candidate && !hasEndedRef.current) {
-        const candidateJson = e.candidate.toJSON ? e.candidate.toJSON() : e.candidate;
-        if (remoteAnsweredRef.current) {
-          socket.emit('call:ice', {
-            to: opponentIdRef.current,
-            toEmail: opponentEmailRef.current,
-            candidate: candidateJson
-          });
-        } else {
-          pendingLocalIceRef.current.push(candidateJson);
-        }
-      }
-    };
-
-    // Envía de golpe todos los candidatos ICE locales guardados en cuanto el receptor contesta
     const flushLocalIce = () => {
       while (pendingLocalIceRef.current.length > 0) {
         const cand = pendingLocalIceRef.current.shift();
@@ -254,8 +225,8 @@ export function MsnCallPanel({
       }
     };
 
-    // Procesa los candidatos ICE recibidos del otro usuario una vez lista la descripción remota
     const flushRemoteIce = async () => {
+      if (!pc) return;
       while (pendingRemoteIceRef.current.length > 0) {
         const candidate = pendingRemoteIceRef.current.shift();
         if (candidate && pc.remoteDescription && pc.signalingState !== 'closed') {
@@ -268,9 +239,10 @@ export function MsnCallPanel({
       }
     };
 
-    // Fuerza renegociación por servidor TURN (relay) si la operadora móvil bloquea P2P directo
-    const triggerTurnRelayRestart = async () => {
+    // Renegociación silenciosa por túnel TURN de Cloudflare (usa call:renegotiate, nunca vuelve a timbrar)
+    const triggerSilentTurnRestart = async () => {
       if (
+        !pc ||
         hasEndedRef.current ||
         !isCaller ||
         relayFallbackUsedRef.current ||
@@ -279,79 +251,29 @@ export function MsnCallPanel({
         return;
       }
       relayFallbackUsedRef.current = true;
-      setStatus('Optimizando red móvil (TURN)...');
+      setStatus('Optimizando túnel móvil...');
       try {
-        pc.setConfiguration(buildIceConfiguration(true));
+        if (cachedIceConfig) {
+          pc.setConfiguration({ ...cachedIceConfig, iceTransportPolicy: 'relay' });
+        }
         const restartOffer = await pc.createOffer({ iceRestart: true });
         await pc.setLocalDescription(restartOffer);
-        socket.emit('call:offer', {
+        socket.emit('call:renegotiate', {
           to: opponentIdRef.current,
           toEmail: opponentEmailRef.current,
-          offer: restartOffer,
-          withVideo
+          offer: restartOffer
         });
       } catch {
-        // Ignorar si la conexión ya se está cerrando
+        // Ignorar si ya se cerró
       }
     };
 
-    // Recibe el audio/vídeo remoto y fuerza la reproducción y salida de audio (altavoz/auricular)
-    pc.ontrack = (e) => {
-      if (hasEndedRef.current) return;
-      const remoteStream = e.streams[0] || new MediaStream([e.track]);
-
-      if (remoteVideoRef.current) {
-        remoteVideoRef.current.srcObject = remoteStream;
-        remoteVideoRef.current.muted = false;
-        remoteVideoRef.current.volume = 1.0;
-        remoteVideoRef.current.play().catch(() => {});
-      }
-
-      if (remoteAudioRef.current) {
-        remoteAudioRef.current.srcObject = remoteStream;
-        remoteAudioRef.current.muted = false;
-        remoteAudioRef.current.volume = 1.0;
-        remoteAudioRef.current.play().catch(() => {});
-      }
-
-      applyAudioOutputRouting(speakerOn, remoteAudioRef.current, remoteVideoRef.current);
-      setStatus('En llamada');
-      setIsConnected(true);
-    };
-
-    // Monitorea el estado ICE y activa automáticamente el túnel TURN si 3G/4G/5G bloquea directo
-    pc.oniceconnectionstatechange = async () => {
-      if (hasEndedRef.current || pc.signalingState === 'closed') return;
-      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
-        setStatus('En llamada');
-        setIsConnected(true);
-      } else if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected') {
-        if (isCaller) {
-          await triggerTurnRelayRestart();
-        } else {
-          setStatus('Reconectando señal móvil...');
-        }
-      }
-    };
-
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'connected') {
-        setStatus('En llamada');
-        setIsConnected(true);
-      } else if (pc.connectionState === 'failed' && isCaller) {
-        triggerTurnRelayRestart();
-      } else if (pc.connectionState === 'disconnected') {
-        setStatus('Señal débil, reconectando...');
-      }
-    };
-
-    // Permite recibir re-ofertas ICE restart si el llamante cambia a modo TURN
-    const handleRenegotiateOffer = async (d: {
+    const handleSilentRenegotiate = async (d: {
       fromId?: string;
       fromEmail?: string;
       offer: RTCSessionDescriptionInit;
     }) => {
-      if (hasEndedRef.current || pc.signalingState === 'closed') return;
+      if (!pc || hasEndedRef.current || pc.signalingState === 'closed') return;
       try {
         await pc.setRemoteDescription(new RTCSessionDescription(d.offer));
         await flushRemoteIce();
@@ -365,38 +287,38 @@ export function MsnCallPanel({
         remoteAnsweredRef.current = true;
         flushLocalIce();
       } catch {
-        // Ignorar si ya está estable
+        // Ignorar
       }
     };
 
-    // Cuando el receptor contesta (call:answer), aplicamos su respuesta y enviamos candidatos en cola
     const handleAnswer = async (d: { fromId?: string; fromEmail?: string; answer: RTCSessionDescriptionInit }) => {
-      if (hasEndedRef.current || pc.signalingState === 'closed' || pc.signalingState === 'stable') return;
+      if (!pc || hasEndedRef.current || pc.signalingState === 'closed' || pc.signalingState === 'stable') return;
       try {
         await pc.setRemoteDescription(new RTCSessionDescription(d.answer));
         remoteAnsweredRef.current = true;
         flushLocalIce();
         await flushRemoteIce();
-        setStatus('Conectando audio/vídeo...');
+        setStatus('En llamada');
+        setIsConnected(true);
 
-        // Si en 5 segundos tras contestar no conectó por P2P (típico en 4G/5G), forzar TURN relay
+        // Si en 5 segundos tras contestar no conectó por P2P (4G/5G), activar TURN silencioso
         window.setTimeout(() => {
           if (
+            pc &&
             !hasEndedRef.current &&
             pc.iceConnectionState !== 'connected' &&
             pc.iceConnectionState !== 'completed'
           ) {
-            triggerTurnRelayRestart();
+            triggerSilentTurnRestart();
           }
         }, 5000);
       } catch {
-        // Ignorar error de estado duplicado
+        // Ignorar
       }
     };
 
-    // Recibe cada ruta de red (candidato ICE) del otro dispositivo
     const handleIce = async (d: { fromId?: string; fromEmail?: string; candidate: RTCIceCandidateInit }) => {
-      if (hasEndedRef.current || !d.candidate || pc.signalingState === 'closed') return;
+      if (!pc || hasEndedRef.current || !d.candidate || pc.signalingState === 'closed') return;
       if (!pc.remoteDescription) {
         pendingRemoteIceRef.current.push(d.candidate);
         return;
@@ -404,11 +326,10 @@ export function MsnCallPanel({
       try {
         await pc.addIceCandidate(new RTCIceCandidate(d.candidate));
       } catch {
-        // Ignorar candidato tardío
+        // Ignorar
       }
     };
 
-    // Cierra la pantalla de llamada si el otro usuario cuelga
     const handleRemoteEnd = (d: { fromId?: string; fromEmail?: string }) => {
       const sameUser =
         (d?.fromEmail && opponentEmailRef.current && d.fromEmail.toLowerCase() === opponentEmailRef.current.toLowerCase()) ||
@@ -422,13 +343,84 @@ export function MsnCallPanel({
       }
     };
 
-    socket.on('call:offer', handleRenegotiateOffer);
+    socket.on('call:renegotiate', handleSilentRenegotiate);
     socket.on('call:answer', handleAnswer);
     socket.on('call:ice', handleIce);
     socket.on('call:end', handleRemoteEnd);
 
-    // Captura micrófono/cámara con restricciones adaptables a redes 2G/3G/4G/5G
-    const startMedia = async () => {
+    const setupCallAndMedia = async () => {
+      // 1. Obtener servidores STUN/TURN efímeros de Cloudflare Calls
+      cachedIceConfig = await fetchCloudflareIceConfiguration(false);
+      if (hasEndedRef.current) return;
+
+      const peer = new RTCPeerConnection(cachedIceConfig);
+      pc = peer;
+      pcRef.current = peer;
+
+      peer.onicecandidate = (e) => {
+        if (e.candidate && !hasEndedRef.current) {
+          const candidateJson = e.candidate.toJSON ? e.candidate.toJSON() : e.candidate;
+          if (remoteAnsweredRef.current) {
+            socket.emit('call:ice', {
+              to: opponentIdRef.current,
+              toEmail: opponentEmailRef.current,
+              candidate: candidateJson
+            });
+          } else {
+            pendingLocalIceRef.current.push(candidateJson);
+          }
+        }
+      };
+
+      peer.ontrack = (e) => {
+        if (hasEndedRef.current) return;
+        const remoteStream = e.streams[0] || new MediaStream([e.track]);
+
+        if (remoteVideoRef.current) {
+          remoteVideoRef.current.srcObject = remoteStream;
+          remoteVideoRef.current.muted = false;
+          remoteVideoRef.current.volume = 1.0;
+          remoteVideoRef.current.play().catch(() => {});
+        }
+
+        if (remoteAudioRef.current) {
+          remoteAudioRef.current.srcObject = remoteStream;
+          remoteAudioRef.current.muted = false;
+          remoteAudioRef.current.volume = 1.0;
+          remoteAudioRef.current.play().catch(() => {});
+        }
+
+        applyAudioOutputRouting(speakerOn, remoteAudioRef.current, remoteVideoRef.current);
+        setStatus('En llamada');
+        setIsConnected(true);
+      };
+
+      peer.oniceconnectionstatechange = async () => {
+        if (hasEndedRef.current || peer.signalingState === 'closed') return;
+        if (peer.iceConnectionState === 'connected' || peer.iceConnectionState === 'completed') {
+          setStatus('En llamada');
+          setIsConnected(true);
+        } else if (peer.iceConnectionState === 'failed') {
+          if (isCaller) {
+            await triggerSilentTurnRestart();
+          } else {
+            setStatus('Reconectando señal...');
+          }
+        }
+      };
+
+      peer.onconnectionstatechange = () => {
+        if (peer.connectionState === 'connected') {
+          setStatus('En llamada');
+          setIsConnected(true);
+        } else if (peer.connectionState === 'failed' && isCaller) {
+          triggerSilentTurnRestart();
+        } else if (peer.connectionState === 'disconnected') {
+          setStatus('Señal débil, reconectando...');
+        }
+      };
+
+      // 2. Capturar micrófono y cámara
       let stream: MediaStream | null = null;
       const videoConstraints: MediaTrackConstraints | boolean = withVideo
         ? {
@@ -461,12 +453,12 @@ export function MsnCallPanel({
             });
             setCamOn(false);
           } catch {
-            // Continuar en modo solo escucha si no hay micrófono disponible
+            // Continuar en modo solo escucha
           }
         }
       }
 
-      if (hasEndedRef.current || pc.signalingState === 'closed') {
+      if (hasEndedRef.current || peer.signalingState === 'closed') {
         stream?.getTracks().forEach((t) => t.stop());
         return;
       }
@@ -478,16 +470,17 @@ export function MsnCallPanel({
           localVideoRef.current.play().catch(() => {});
         }
         stream.getTracks().forEach((track) => {
-          pc.addTrack(track, stream!);
+          peer.addTrack(track, stream!);
         });
       }
 
+      // 3. Crear oferta o responder
       if (isCaller) {
-        const offer = await pc.createOffer({
+        const offer = await peer.createOffer({
           offerToReceiveAudio: true,
           offerToReceiveVideo: withVideo
         });
-        await pc.setLocalDescription(offer);
+        await peer.setLocalDescription(offer);
         socket.emit('call:offer', {
           to: opponentIdRef.current,
           toEmail: opponentEmailRef.current,
@@ -495,10 +488,10 @@ export function MsnCallPanel({
           withVideo
         });
       } else if (incomingOffer) {
-        await pc.setRemoteDescription(new RTCSessionDescription(incomingOffer));
+        await peer.setRemoteDescription(new RTCSessionDescription(incomingOffer));
         await flushRemoteIce();
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
+        const answer = await peer.createAnswer();
+        await peer.setLocalDescription(answer);
         socket.emit('call:answer', {
           to: opponentIdRef.current,
           toEmail: opponentEmailRef.current,
@@ -506,11 +499,12 @@ export function MsnCallPanel({
         });
         remoteAnsweredRef.current = true;
         flushLocalIce();
-        setStatus('Conectando audio/vídeo...');
+        setStatus('En llamada');
+        setIsConnected(true);
       }
     };
 
-    startMedia().catch(() => {
+    setupCallAndMedia().catch(() => {
       if (!hasEndedRef.current) {
         setStatus('Error de micrófono/cámara');
       }
@@ -518,7 +512,7 @@ export function MsnCallPanel({
 
     return () => {
       hasEndedRef.current = true;
-      socket.off('call:offer', handleRenegotiateOffer);
+      socket.off('call:renegotiate', handleSilentRenegotiate);
       socket.off('call:answer', handleAnswer);
       socket.off('call:ice', handleIce);
       socket.off('call:end', handleRemoteEnd);
@@ -526,7 +520,6 @@ export function MsnCallPanel({
     };
   }, [socket, isCaller, withVideo, incomingOffer]);
 
-  // Activa o silencia el micrófono local
   const toggleMic = () => {
     localStreamRef.current?.getAudioTracks().forEach((t) => {
       t.enabled = !micOn;
@@ -534,7 +527,6 @@ export function MsnCallPanel({
     setMicOn(!micOn);
   };
 
-  // Activa o apaga la cámara local
   const toggleCam = () => {
     localStreamRef.current?.getVideoTracks().forEach((t) => {
       t.enabled = !camOn;
@@ -542,14 +534,12 @@ export function MsnCallPanel({
     setCamOn(!camOn);
   };
 
-  // Alterna entre altavoz externo y auricular interno en llamadas y videollamadas
   const toggleSpeaker = () => {
     const nextState = !speakerOn;
     setSpeakerOn(nextState);
     applyAudioOutputRouting(nextState, remoteAudioRef.current, remoteVideoRef.current);
   };
 
-  // Finaliza la llamada y avisa al otro usuario
   const hangUp = () => {
     if (!hasEndedRef.current) {
       hasEndedRef.current = true;
@@ -566,7 +556,6 @@ export function MsnCallPanel({
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col justify-between bg-gradient-to-b from-[#07192c] via-[#0c2d48] to-[#081b2e] text-white select-none overflow-hidden">
-      {/* Usamos sr-only en lugar de hidden (display:none) para que Android/iOS WebView no pause el audio */}
       <audio ref={remoteAudioRef} autoPlay playsInline className="sr-only" />
 
       {withVideo && (
@@ -582,7 +571,6 @@ export function MsnCallPanel({
         <div className="absolute inset-0 bg-gradient-to-b from-black/55 via-transparent to-black/75 pointer-events-none z-0" />
       )}
 
-      {/* Cabecera estilo Kovio+ con nombre, cifrado y estado de la llamada */}
       <div className="relative z-10 flex flex-col items-center pt-10 px-4 text-center">
         <div className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-white/12 border border-white/25 text-xs font-bold text-sky-200 mb-3 backdrop-blur-md shadow-sm">
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
@@ -598,7 +586,6 @@ export function MsnCallPanel({
         </p>
       </div>
 
-      {/* Avatar animado durante llamadas de solo voz */}
       {!withVideo && (
         <div className="relative z-10 my-auto flex flex-col items-center justify-center">
           <div className="relative flex items-center justify-center">
@@ -621,7 +608,6 @@ export function MsnCallPanel({
         </div>
       )}
 
-      {/* Vista previa de cámara propia en videollamadas */}
       {withVideo && (
         <video
           ref={localVideoRef}
@@ -632,10 +618,8 @@ export function MsnCallPanel({
         />
       )}
 
-      {/* Barra inferior de controles (Altavoz, Micrófono, Cámara y Colgar) */}
       <div className="relative z-10 pb-8 pt-4 px-4 flex flex-col items-center">
         <div className="flex items-center justify-center gap-4 sm:gap-5 px-5 py-3.5 rounded-[32px] bg-white/14 backdrop-blur-xl border border-white/25 shadow-[0_12px_35px_rgba(0,0,0,0.45)]">
-          {/* Botón de ALTAVOZ (siempre disponible en llamadas y videollamadas) */}
           <div className="flex flex-col items-center gap-1">
             <button
               type="button"
@@ -653,7 +637,6 @@ export function MsnCallPanel({
             <span className="text-[10px] font-bold text-sky-100">Altavoz</span>
           </div>
 
-          {/* Botón de MICRÓFONO */}
           <div className="flex flex-col items-center gap-1">
             <button
               type="button"
@@ -669,7 +652,6 @@ export function MsnCallPanel({
             <span className="text-[10px] font-bold text-sky-100">{micOn ? 'Silenciar' : 'Activado'}</span>
           </div>
 
-          {/* Botón de CÁMARA (en videollamadas) */}
           {withVideo && (
             <div className="flex flex-col items-center gap-1">
               <button
@@ -687,7 +669,6 @@ export function MsnCallPanel({
             </div>
           )}
 
-          {/* Botón de COLGAR */}
           <div className="flex flex-col items-center gap-1">
             <button
               type="button"
