@@ -1,5 +1,5 @@
 // ============================================================================
-// PARTE 1 DE 4: Importaciones, almacenamiento de archivos, Gmail API y SMS
+// PARTE 1 DE 2: server/src/index.ts - Express, Upload, Gmail, SMS, Push FCM y Login
 // ============================================================================
 import express from 'express';
 import http from 'http';
@@ -26,7 +26,7 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '15mb' }));
 
-// Directorio persistente de datos (en Railway usa /data si existe)
+// Directorio persistente de datos (en Railway usa el volumen /data si existe)
 const dataBaseDir = process.env.DB_PATH
   ? path.dirname(process.env.DB_PATH)
   : fs.existsSync('/data')
@@ -326,13 +326,17 @@ app.post('/api/send-code', async (req, res) => {
   }
 });
 
+// Tolerancia ampliada para conexiones móviles 2G/3G/4G con alta latencia
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: '*', methods: ['GET', 'POST'] },
-  maxHttpBufferSize: 15e6
+  maxHttpBufferSize: 15e6,
+  pingTimeout: 45000,
+  pingInterval: 15000
 });
+
 // ============================================================================
-// PARTE 2 DE 4: Historias, Canales, Sesiones y Notificaciones Push FCM v1
+// Historias, Canales, Sesiones y Notificaciones Push FCM v1
 // ============================================================================
 interface StoryPrivacyRule {
   mode: 'contacts' | 'except' | 'only' | 'close_friends';
@@ -450,7 +454,7 @@ function saveSocialState() {
   }
 }
 
-// --- Almacenamiento persistente de tokens Push FCM de dispositivos Android ---
+// Almacenamiento persistente de tokens Push FCM de dispositivos móviles
 const pushTokensFilePath = path.join(dataBaseDir, 'kovio_push_tokens.json');
 
 function loadPushTokens(): Record<string, string[]> {
@@ -474,7 +478,6 @@ function savePushTokens() {
   }
 }
 
-// Registra el token FCM de un usuario móvil (guarda hasta 3 dispositivos recientes)
 function registerUserPushToken(email: string, token: string) {
   const cleanEmail = (email || '').trim().toLowerCase();
   const cleanToken = (token || '').trim();
@@ -487,7 +490,6 @@ function registerUserPushToken(email: string, token: string) {
   }
 }
 
-// Genera el token de autenticación OAuth2 para Firebase Cloud Messaging HTTP v1
 async function getFirebaseAccessToken(): Promise<string | null> {
   const projectId = process.env.FIREBASE_PROJECT_ID;
   const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
@@ -531,7 +533,6 @@ async function getFirebaseAccessToken(): Promise<string | null> {
   return data.access_token || null;
 }
 
-// Envía notificación Push de alta prioridad al móvil Android aunque la app esté cerrada
 async function sendPushNotificationToUser(
   targetEmail: string,
   payload: {
@@ -681,6 +682,8 @@ const pendingCallsByEmail = new Map<string, {
   withVideo: boolean;
   expiresAt: number;
 }>();
+// Cola de candidatos ICE pendientes mientras el móvil destino despierta por Push en 2G/3G/4G/5G
+const pendingIceByEmail = new Map<string, Array<{ fromId: string; fromEmail?: string; candidate: unknown; expiresAt: number }>>();
 
 const activeGroupCalls = new Map<string, Set<string>>();
 
@@ -729,7 +732,7 @@ function resolveTargetSocketId(targetId?: string, targetEmail?: string): string 
   return undefined;
 }
 // ============================================================================
-// PARTE 3 DE 4: Conexión Socket.IO, Login, Registro Push Token, Historias y Canales
+// PARTE 2 DE 2: server/src/index.ts - Socket.IO, Push, Llamadas 1 a 1 y Grupales
 // ============================================================================
 io.on('connection', (socket) => {
   socket.on('auth:send_verification_code', async (data: { target: string }) => {
@@ -863,9 +866,14 @@ io.on('connection', (socket) => {
 
       io.emit('users:update', getAllUsersList());
 
-      const pendingCall = pendingCallsByEmail.get(user.email.toLowerCase());
+      // Entrega llamada pendiente y todos los candidatos ICE guardados mientras despertaba el móvil
+      const lowerEmail = user.email.toLowerCase();
+      const pendingCall = pendingCallsByEmail.get(lowerEmail);
+      const queuedIce = pendingIceByEmail.get(lowerEmail) || [];
+      pendingIceByEmail.delete(lowerEmail);
+
       if (pendingCall) {
-        pendingCallsByEmail.delete(user.email.toLowerCase());
+        pendingCallsByEmail.delete(lowerEmail);
         if (Date.now() <= pendingCall.expiresAt && onlineUsers.has(pendingCall.fromId)) {
           activeCallsBySocket.set(socket.id, pendingCall.fromId);
           activeCallsBySocket.set(pendingCall.fromId, socket.id);
@@ -877,6 +885,16 @@ io.on('connection', (socket) => {
             offer: pendingCall.offer,
             withVideo: pendingCall.withVideo
           });
+
+          for (const item of queuedIce) {
+            if (Date.now() <= item.expiresAt) {
+              socket.emit('call:ice', {
+                fromId: item.fromId,
+                fromEmail: item.fromEmail,
+                candidate: item.candidate
+              });
+            }
+          }
         }
       }
 
@@ -888,7 +906,7 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Guarda el token FCM del móvil Android para recibir notificaciones con la app cerrada
+  // Guarda el token FCM del móvil Android/iOS para recibir notificaciones con la app cerrada
   socket.on('push:register_token', (data: { token?: string }) => {
     const user = onlineUsers.get(socket.id);
     if (!user || !data?.token) return;
@@ -1107,9 +1125,7 @@ io.on('connection', (socket) => {
 
     socket.emit('chat:history', { contactId: data.contactId || `offline_${targetEmail}`, messages: formatted });
   });
-// ============================================================================
-// PARTE 4A DE 4: Mensajes privados con Push FCM, edición, juegos y llamadas 1 a 1
-// ============================================================================
+
   // Envío de mensajes privados + notificación Push si el destinatario está offline
   socket.on('chat:message', (data: { to?: string; toEmail?: string; clientMsgId?: string; sentAtMs?: number; text?: string; mediaUrl?: string; mediaType?: 'image' | 'drawing' | 'audio' | 'video' | 'file'; fileName?: string; color?: string; senderPublicKey?: string }) => {
     const sender = onlineUsers.get(socket.id);
@@ -1139,7 +1155,6 @@ io.on('connection', (socket) => {
         timestamp
       });
 
-      // Si el destinatario no está conectado, dispara notificación Push FCM de alta prioridad
       if (!isTargetConnected) {
         const row = db
           .prepare('SELECT COUNT(*) as cnt FROM messages WHERE receiver_email = ? AND is_read = 0')
@@ -1295,7 +1310,7 @@ io.on('connection', (socket) => {
   });
 
   // =========================================================================
-  // SEÑALIZACIÓN WEBRTC DE LLAMADAS Y VIDEOLLAMADAS 1 A 1
+  // SEÑALIZACIÓN WEBRTC DE LLAMADAS Y VIDEOLLAMADAS 1 A 1 (2G/3G/4G/5G)
   // =========================================================================
   socket.on('call:offer', (data: { to?: string; toEmail?: string; offer: unknown; withVideo: boolean }) => {
     const sender = onlineUsers.get(socket.id);
@@ -1335,7 +1350,6 @@ io.on('connection', (socket) => {
         expiresAt: Date.now() + 35_000
       });
 
-      // Despierta el móvil del destinatario con notificación de llamada entrante
       sendPushNotificationToUser(cleanTargetEmail, {
         title: sender.username,
         body: data.withVideo ? '📹 Videollamada entrante en Kovio+...' : '📞 Llamada de voz entrante en Kovio+...',
@@ -1364,14 +1378,32 @@ io.on('connection', (socket) => {
 
   socket.on('call:ice', (data: { to?: string; toEmail?: string; candidate: unknown }) => {
     const sender = onlineUsers.get(socket.id);
-    const targetSocketId = resolveTargetSocketId(data.to, data.toEmail);
-    if (!targetSocketId) return;
+    const cleanTargetEmail = (
+      data.toEmail ||
+      (data.to?.startsWith('offline_') ? data.to.replace('offline_', '') : '')
+    ).trim().toLowerCase();
 
-    io.to(targetSocketId).emit('call:ice', {
-      fromId: socket.id,
-      fromEmail: sender?.email,
-      candidate: data.candidate
-    });
+    const targetSocketId = resolveTargetSocketId(data.to, cleanTargetEmail);
+    if (targetSocketId) {
+      io.to(targetSocketId).emit('call:ice', {
+        fromId: socket.id,
+        fromEmail: sender?.email,
+        candidate: data.candidate
+      });
+      return;
+    }
+
+    // Si el móvil receptor aún está despertando tras el Push, guardamos el candidato ICE en cola
+    if (cleanTargetEmail && data.candidate) {
+      const list = pendingIceByEmail.get(cleanTargetEmail) || [];
+      list.push({
+        fromId: socket.id,
+        fromEmail: sender?.email,
+        candidate: data.candidate,
+        expiresAt: Date.now() + 35_000
+      });
+      pendingIceByEmail.set(cleanTargetEmail, list.slice(-30));
+    }
   });
 
   socket.on('call:end', (data: { to?: string; toEmail?: string }) => {
@@ -1380,6 +1412,7 @@ io.on('connection', (socket) => {
     const cleanTargetEmail = (data?.toEmail || '').trim().toLowerCase();
     if (cleanTargetEmail) {
       pendingCallsByEmail.delete(cleanTargetEmail);
+      pendingIceByEmail.delete(cleanTargetEmail);
     }
 
     const targetSocketId = resolveTargetSocketId(data?.to, cleanTargetEmail) || peerFromMap;
@@ -1393,9 +1426,7 @@ io.on('connection', (socket) => {
       });
     }
   });
-// ============================================================================
-// PARTE 4B DE 4: Llamadas grupales, salas de chat, desconexión y arranque
-// ============================================================================
+
   // =========================================================================
   // SEÑALIZACIÓN WEBRTC MULTIPUNTO PARA LLAMADAS Y VIDEOLLAMADAS GRUPALES
   // =========================================================================
@@ -1414,6 +1445,7 @@ io.on('connection', (socket) => {
       const targetSockId = resolveTargetSocketId(undefined, em);
       const targetUser = targetSockId ? onlineUsers.get(targetSockId) : undefined;
       if (targetUser) invitedNames.push(targetUser.username);
+
       if (targetSockId) {
         io.to(targetSockId).emit('group_call:invite', {
           callId: data.callId,
@@ -1424,6 +1456,16 @@ io.on('connection', (socket) => {
           withVideo: data.withVideo,
           memberNames: invitedNames
         });
+      } else {
+        // Despierta también a invitados de llamada grupal con la app cerrada
+        sendPushNotificationToUser(em, {
+          title: data.roomName || `Llamada grupal de ${host.username}`,
+          body: data.withVideo ? `📹 ${host.username} te invita a una videollamada grupal` : `📞 ${host.username} te invita a una llamada grupal`,
+          isCall: true,
+          senderEmail: host.email,
+          senderName: host.username,
+          unreadCount: 1
+        }).catch(() => {});
       }
     }
   });

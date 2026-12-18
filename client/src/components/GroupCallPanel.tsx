@@ -1,5 +1,8 @@
+// ============================================================================
+// PARTE 1 DE 2: GroupCallPanel.tsx - STUN/TURN 4G/5G, enrutamiento de audio y tarjetas
+// ============================================================================
 import { useEffect, useRef, useState } from 'react';
-import { PhoneOff, Mic, MicOff, Video, VideoOff, Users, ShieldCheck } from 'lucide-react';
+import { PhoneOff, Mic, MicOff, Video, VideoOff, Volume2, VolumeX, Users, ShieldCheck } from 'lucide-react';
 import { Socket } from 'socket.io-client';
 
 export interface GroupCallParticipant {
@@ -19,18 +22,88 @@ interface GroupCallPanelProps {
   onEndGroupCall: () => void;
 }
 
+// Formatea el tiempo transcurrido en MM:SS
 function formatDuration(seconds: number): string {
   const mins = Math.floor(seconds / 60);
   const secs = seconds % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+// Aplica modo altavoz o auricular en Android/iOS nativo y escritorio
+function applyGroupAudioRouting(speakerEnabled: boolean) {
+  try {
+    if (window.KovioNative && typeof window.KovioNative.setSpeakerphone === 'function') {
+      window.KovioNative.setSpeakerphone(speakerEnabled);
+    }
+  } catch {
+    // Ignorar fuera de móvil nativo
+  }
+
+  try {
+    const mediaEls = Array.from(document.querySelectorAll('audio, video')) as Array<
+      HTMLMediaElement & { setSinkId?: (id: string) => Promise<void> }
+    >;
+    if (navigator.mediaDevices?.enumerateDevices) {
+      navigator.mediaDevices
+        .enumerateDevices()
+        .then((devices) => {
+          const outputs = devices.filter((d) => d.kind === 'audiooutput');
+          if (outputs.length === 0) return;
+          const speakerDev =
+            outputs.find((d) => /speaker|altavoz|external/i.test(d.label)) || outputs[0];
+          const earpieceDev =
+            outputs.find((d) => /earpiece|auricular|receiver|default/i.test(d.label)) || outputs[0];
+          const targetId = speakerEnabled ? speakerDev.deviceId : earpieceDev.deviceId;
+          mediaEls.forEach((el) => {
+            if (typeof el.setSinkId === 'function' && targetId) {
+              el.setSinkId(targetId).catch(() => {});
+            }
+          });
+        })
+        .catch(() => {});
+    }
+  } catch {
+    // Ignorar
+  }
+}
+
+// Configuración STUN + TURN para atravesar redes móviles 2G/3G/4G/5G en llamadas grupales
+function buildGroupIceConfiguration(forceRelay = false): RTCConfiguration {
+  const TURN_USER = import.meta.env.VITE_TURN_USER || 'e8c8f8ca6e912973193d6bec';
+  const TURN_CRED = import.meta.env.VITE_TURN_CRED || 'zoc6zYBVvfUuZEzl';
+
+  return {
+    iceCandidatePoolSize: 8,
+    iceTransportPolicy: forceRelay ? 'relay' : 'all',
+    bundlePolicy: 'max-bundle',
+    rtcpMuxPolicy: 'require',
+    iceServers: [
+      { urls: 'stun:google.com' },
+      { urls: 'stun:google.com' },
+      { urls: 'stun:stun.relay.metered.ca:80' },
+      {
+        urls: [
+          'turn:standard.relay.metered.ca:80',
+          'turn:standard.relay.metered.ca:80?transport=tcp',
+          'turn:standard.relay.metered.ca:443',
+          'turns:standard.relay.metered.ca:443?transport=tcp'
+        ],
+        username: TURN_USER,
+        credential: TURN_CRED
+      }
+    ]
+  };
+}
+
+// Tarjeta individual de cada participante remoto con audio activo en WebView
 function RemoteParticipantTile({
   participant,
-  withVideo
+  withVideo,
+  speakerOn
 }: {
   participant: GroupCallParticipant;
   withVideo: boolean;
+  speakerOn: boolean;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -39,20 +112,26 @@ function RemoteParticipantTile({
     if (!participant.stream) return;
     if (videoRef.current) {
       videoRef.current.srcObject = participant.stream;
+      videoRef.current.muted = false;
+      videoRef.current.volume = 1.0;
       videoRef.current.play().catch(() => {});
     }
     if (audioRef.current) {
       audioRef.current.srcObject = participant.stream;
+      audioRef.current.muted = false;
+      audioRef.current.volume = 1.0;
       audioRef.current.play().catch(() => {});
     }
-  }, [participant.stream]);
+    applyGroupAudioRouting(speakerOn);
+  }, [participant.stream, speakerOn]);
 
   const hasPhoto = participant.avatar?.startsWith('data:image') || participant.avatar?.startsWith('http');
   const hasVideoTrack = Boolean(withVideo && participant.stream && participant.stream.getVideoTracks().length > 0);
 
   return (
     <div className="relative rounded-3xl overflow-hidden bg-gradient-to-b from-[#0e3454] to-[#081d30] border border-white/20 shadow-xl flex flex-col items-center justify-center p-4 min-h-[165px]">
-      <audio ref={audioRef} autoPlay playsInline className="hidden" />
+      {/* sr-only evita que Android/iOS WebView suspenda el audio del participante */}
+      <audio ref={audioRef} autoPlay playsInline className="sr-only" />
 
       {hasVideoTrack ? (
         <video
@@ -81,7 +160,9 @@ function RemoteParticipantTile({
     </div>
   );
 }
-
+// ============================================================================
+// PARTE 2 DE 2: GroupCallPanel.tsx - WebRTC grupal 4G/5G, Altavoz e interfaz Kovio+
+// ============================================================================
 export function GroupCallPanel({
   socket,
   callId,
@@ -101,7 +182,14 @@ export function GroupCallPanel({
   const [participants, setParticipants] = useState<GroupCallParticipant[]>([]);
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(withVideo);
+  // Altavoz activado por defecto en videollamada grupal y en auricular en llamada grupal de voz
+  const [speakerOn, setSpeakerOn] = useState(withVideo);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+
+  // Sincroniza el enrutamiento de audio cuando cambia el estado del altavoz
+  useEffect(() => {
+    applyGroupAudioRouting(speakerOn);
+  }, [speakerOn]);
 
   useEffect(() => {
     onEndRef.current = onEndGroupCall;
@@ -113,7 +201,15 @@ export function GroupCallPanel({
     }, 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  // Libera micrófono, cámara, altavoz y conexiones P2P al salir de la sala
   const cleanupGroupCall = () => {
+    try {
+      window.KovioNative?.setSpeakerphone?.(false);
+    } catch {
+      // Ignorar
+    }
+
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((track) => {
         track.enabled = false;
@@ -137,19 +233,14 @@ export function GroupCallPanel({
     if (!socket || !callId) return;
     hasEndedRef.current = false;
 
-    const stun1 = atob('c3R1bjpzdHVuLmwuZ29vZ2xlLmNvbToxOTMwMg==');
-    const stun2 = atob('c3R1bjpzdHVuMS5sLmdvb2dsZS5jb206MTkzMDI=');
-    const stun3 = atob('c3R1bjpzdHVuMi5sLmdvb2dsZS5jb206MTkzMDI=');
-
+    // Crea una conexión WebRTC con soporte STUN + TURN para cada participante
     const createPeerConnection = (peerId: string, peerName: string, peerAvatar: string) => {
       const existing = peersRef.current.get(peerId);
       if (existing && existing.signalingState !== 'closed') {
         return existing;
       }
 
-      const pc = new RTCPeerConnection({
-        iceServers: [{ urls: stun1 }, { urls: stun2 }, { urls: stun3 }]
-      });
+      const pc = new RTCPeerConnection(buildGroupIceConfiguration(false));
       peersRef.current.set(peerId, pc);
 
       if (localStreamRef.current) {
@@ -159,11 +250,12 @@ export function GroupCallPanel({
       }
 
       pc.onicecandidate = (e) => {
-        if (e.candidate) {
+        if (e.candidate && !hasEndedRef.current) {
+          const candidateJson = e.candidate.toJSON ? e.candidate.toJSON() : e.candidate;
           socket.emit('group_call:ice', {
             callId,
             to: peerId,
-            candidate: e.candidate
+            candidate: candidateJson
           });
         }
       };
@@ -174,15 +266,39 @@ export function GroupCallPanel({
           const idx = prev.findIndex((p) => p.peerId === peerId);
           if (idx >= 0) {
             const copy = [...prev];
-            copy[idx] = { ...copy[idx], name: peerName || copy[idx].name, avatar: peerAvatar || copy[idx].avatar, stream: remoteStream };
+            copy[idx] = {
+              ...copy[idx],
+              name: peerName || copy[idx].name,
+              avatar: peerAvatar || copy[idx].avatar,
+              stream: remoteStream
+            };
             return copy;
           }
           return [...prev, { peerId, name: peerName, avatar: peerAvatar, stream: remoteStream }];
         });
       };
 
+      // Si falla la conexión directa por 3G/4G/5G, reintenta forzando túnel TURN
+      pc.oniceconnectionstatechange = async () => {
+        if (pc.iceConnectionState === 'failed' && pc.signalingState === 'stable') {
+          try {
+            pc.setConfiguration(buildGroupIceConfiguration(true));
+            const restartOffer = await pc.createOffer({ iceRestart: true });
+            await pc.setLocalDescription(restartOffer);
+            socket.emit('group_call:offer', {
+              callId,
+              to: peerId,
+              offer: restartOffer,
+              withVideo
+            });
+          } catch {
+            // Ignorar si se desconectó
+          }
+        }
+      };
+
       pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        if (pc.connectionState === 'closed') {
           peersRef.current.delete(peerId);
           setParticipants((prev) => prev.filter((p) => p.peerId !== peerId));
         }
@@ -201,7 +317,7 @@ export function GroupCallPanel({
       const queue = pendingIceRef.current.get(peerId) || [];
       while (queue.length > 0) {
         const cand = queue.shift();
-        if (cand) {
+        if (cand && pc.signalingState !== 'closed') {
           try {
             await pc.addIceCandidate(new RTCIceCandidate(cand));
           } catch {
@@ -215,7 +331,10 @@ export function GroupCallPanel({
       if (data.callId !== callId || !data.peerId) return;
       try {
         const pc = createPeerConnection(data.peerId, data.peerName, data.peerAvatar);
-        const offer = await pc.createOffer();
+        const offer = await pc.createOffer({
+          offerToReceiveAudio: true,
+          offerToReceiveVideo: withVideo
+        });
         await pc.setLocalDescription(offer);
         socket.emit('group_call:offer', {
           callId,
@@ -292,7 +411,13 @@ export function GroupCallPanel({
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          video: withVideo ? { facingMode: 'user' } : false
+          video: withVideo
+            ? {
+                facingMode: 'user',
+                width: { ideal: 640, max: 1280 },
+                height: { ideal: 480, max: 720 }
+              }
+            : false
         });
         if (hasEndedRef.current) {
           stream.getTracks().forEach((t) => t.stop());
@@ -307,6 +432,7 @@ export function GroupCallPanel({
         try {
           const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true });
           localStreamRef.current = audioOnly;
+          setCamOn(false);
         } catch {
           // Continuar como oyente si no hay micrófono
         }
@@ -343,6 +469,13 @@ export function GroupCallPanel({
       t.enabled = !camOn;
     });
     setCamOn(!camOn);
+  };
+
+  // Alterna entre altavoz externo y auricular interno en llamadas y videollamadas grupales
+  const toggleSpeaker = () => {
+    const nextState = !speakerOn;
+    setSpeakerOn(nextState);
+    applyGroupAudioRouting(nextState);
   };
 
   const leaveCall = () => {
@@ -405,7 +538,12 @@ export function GroupCallPanel({
 
         {/* Tarjetas de los demás participantes */}
         {participants.map((p) => (
-          <RemoteParticipantTile key={p.peerId} participant={p} withVideo={withVideo} />
+          <RemoteParticipantTile
+            key={p.peerId}
+            participant={p}
+            withVideo={withVideo}
+            speakerOn={speakerOn}
+          />
         ))}
 
         {participants.length === 0 && (
@@ -415,41 +553,74 @@ export function GroupCallPanel({
         )}
       </div>
 
-      {/* Barra inferior de controles */}
+      {/* Barra inferior de controles (Altavoz, Micrófono, Cámara y Colgar) */}
       <div className="pb-3 flex flex-col items-center">
-        <div className="flex items-center justify-center gap-5 px-6 py-3.5 rounded-full bg-white/12 backdrop-blur-xl border border-white/20 shadow-2xl">
-          <button
-            type="button"
-            onClick={toggleMic}
-            title={micOn ? 'Silenciar micrófono' : 'Activar micrófono'}
-            className={`w-13 h-13 rounded-full flex items-center justify-center transition cursor-pointer shadow-lg ${
-              micOn ? 'bg-white/20 hover:bg-white/30 text-white' : 'bg-white text-slate-900'
-            }`}
-          >
-            {micOn ? <Mic className="w-6 h-6" /> : <MicOff className="w-6 h-6" />}
-          </button>
-
-          {withVideo && (
+        <div className="flex items-center justify-center gap-4 sm:gap-5 px-5 py-3.5 rounded-[32px] bg-white/14 backdrop-blur-xl border border-white/25 shadow-[0_12px_35px_rgba(0,0,0,0.45)]">
+          {/* Botón de ALTAVOZ */}
+          <div className="flex flex-col items-center gap-1">
             <button
               type="button"
-              onClick={toggleCam}
-              title={camOn ? 'Apagar cámara' : 'Encender cámara'}
-              className={`w-13 h-13 rounded-full flex items-center justify-center transition cursor-pointer shadow-lg ${
-                camOn ? 'bg-white/20 hover:bg-white/30 text-white' : 'bg-white text-slate-900'
+              onClick={toggleSpeaker}
+              title={speakerOn ? 'Desactivar altavoz' : 'Activar altavoz'}
+              aria-label={speakerOn ? 'Desactivar altavoz' : 'Activar altavoz'}
+              className={`w-12 h-12 sm:w-13 sm:h-13 rounded-full flex items-center justify-center transition cursor-pointer shadow-lg ${
+                speakerOn
+                  ? 'bg-gradient-to-tr from-[#0ea5e9] to-[#22c55e] text-white ring-2 ring-white/80 shadow-[0_0_18px_rgba(14,165,233,0.65)]'
+                  : 'bg-white/20 hover:bg-white/30 text-white'
               }`}
             >
-              {camOn ? <Video className="w-6 h-6" /> : <VideoOff className="w-6 h-6" />}
+              {speakerOn ? <Volume2 className="w-6 h-6" /> : <VolumeX className="w-6 h-6" />}
             </button>
+            <span className="text-[10px] font-bold text-sky-100">Altavoz</span>
+          </div>
+
+          {/* Botón de MICRÓFONO */}
+          <div className="flex flex-col items-center gap-1">
+            <button
+              type="button"
+              onClick={toggleMic}
+              title={micOn ? 'Silenciar micrófono' : 'Activar micrófono'}
+              aria-label={micOn ? 'Silenciar micrófono' : 'Activar micrófono'}
+              className={`w-12 h-12 sm:w-13 sm:h-13 rounded-full flex items-center justify-center transition cursor-pointer shadow-lg ${
+                micOn ? 'bg-white/20 hover:bg-white/30 text-white' : 'bg-white text-slate-900 ring-2 ring-sky-300'
+              }`}
+            >
+              {micOn ? <Mic className="w-6 h-6" /> : <MicOff className="w-6 h-6" />}
+            </button>
+            <span className="text-[10px] font-bold text-sky-100">{micOn ? 'Silenciar' : 'Activado'}</span>
+          </div>
+
+          {/* Botón de CÁMARA */}
+          {withVideo && (
+            <div className="flex flex-col items-center gap-1">
+              <button
+                type="button"
+                onClick={toggleCam}
+                title={camOn ? 'Apagar cámara' : 'Encender cámara'}
+                aria-label={camOn ? 'Apagar cámara' : 'Encender cámara'}
+                className={`w-12 h-12 sm:w-13 sm:h-13 rounded-full flex items-center justify-center transition cursor-pointer shadow-lg ${
+                  camOn ? 'bg-white/20 hover:bg-white/30 text-white' : 'bg-white text-slate-900 ring-2 ring-sky-300'
+                }`}
+              >
+                {camOn ? <Video className="w-6 h-6" /> : <VideoOff className="w-6 h-6" />}
+              </button>
+              <span className="text-[10px] font-bold text-sky-100">{camOn ? 'Cámara' : 'Apagada'}</span>
+            </div>
           )}
 
-          <button
-            type="button"
-            onClick={leaveCall}
-            title="Salir de la llamada grupal"
-            className="w-15 h-15 rounded-full bg-red-600 hover:bg-red-500 active:scale-95 text-white flex items-center justify-center shadow-[0_0_25px_rgba(239,68,68,0.65)] transition cursor-pointer"
-          >
-            <PhoneOff className="w-7 h-7" />
-          </button>
+          {/* Botón de COLGAR */}
+          <div className="flex flex-col items-center gap-1">
+            <button
+              type="button"
+              onClick={leaveCall}
+              title="Salir de la llamada grupal"
+              aria-label="Salir de la llamada grupal"
+              className="w-13 h-13 sm:w-14 sm:h-14 rounded-full bg-red-600 hover:bg-red-500 active:scale-95 text-white flex items-center justify-center shadow-[0_0_25px_rgba(239,68,68,0.65)] transition cursor-pointer"
+            >
+              <PhoneOff className="w-6 h-6 sm:w-7 sm:h-7" />
+            </button>
+            <span className="text-[10px] font-bold text-red-200">Colgar</span>
+          </div>
         </div>
       </div>
     </div>

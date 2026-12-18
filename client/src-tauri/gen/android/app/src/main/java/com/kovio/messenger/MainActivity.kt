@@ -1,4 +1,3 @@
-
 package com.kovio.messenger
 
 import android.Manifest
@@ -11,6 +10,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.Bundle
@@ -18,9 +19,12 @@ import android.os.PowerManager
 import android.provider.ContactsContract
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
+import android.webkit.WebChromeClient
 import android.webkit.WebView
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
+import androidx.core.app.Person
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 
@@ -28,6 +32,7 @@ class MainActivity : TauriActivity() {
   companion object {
     const val MSG_CHANNEL_ID = "kovio_messages_channel_v3"
     const val CALL_CHANNEL_ID = "kovio_calls_channel_v3"
+    const val GROUP_KEY_MESSAGES = "com.kovio.messenger.GROUP_MESSAGES"
     const val BADGE_NOTIF_ID = 8001
     const val CALL_NOTIF_ID = 8002
   }
@@ -35,7 +40,7 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
 
-    // Permite mostrar la actividad encima de la pantalla de bloqueo cuando entra una llamada
+    // Permite mostrar la app encima de la pantalla de bloqueo al recibir una llamada
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
       setShowWhenLocked(true)
       setTurnScreenOn(true)
@@ -75,6 +80,12 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     try {
+      // Reinicia el contador acumulativo de push y limpia la notificación de llamada entrante
+      getSharedPreferences("kovio_prefs", Context.MODE_PRIVATE)
+        .edit()
+        .putInt("pending_unread_count", 0)
+        .apply()
+
       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
       nm.cancel(CALL_NOTIF_ID)
     } catch (_: Exception) {
@@ -83,8 +94,25 @@ class MainActivity : TauriActivity() {
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
+    // Activa audio/vídeo WebRTC sin bloqueo de gesto y registra puentes nativos
+    webView.settings.mediaPlaybackRequiresUserGesture = false
     webView.addJavascriptInterface(ContactsBridge(), "KovioContacts")
     webView.addJavascriptInterface(NativeNotificationsBridge(), "KovioNative")
+
+    // Aprueba automáticamente las peticiones WebRTC de micrófono y cámara dentro del WebView
+    val previousChromeClient = webView.webChromeClient
+    webView.webChromeClient = object : WebChromeClient() {
+      override fun onPermissionRequest(request: PermissionRequest?) {
+        if (request == null) return
+        runOnUiThread {
+          try {
+            request.grant(request.resources)
+          } catch (_: Exception) {
+            previousChromeClient?.onPermissionRequest(request)
+          }
+        }
+      }
+    }
   }
 
   private fun startKeepAliveService() {
@@ -100,8 +128,8 @@ class MainActivity : TauriActivity() {
   }
 
   /**
-   * Crea los canales de notificación de alta prioridad (IMPORTANCE_HIGH) para que
-   * aparezcan en la cortina superior del móvil y activen el globo rojo en el icono.
+   * Crea los canales de notificación de alta prioridad (IMPORTANCE_HIGH) para despliegue
+   * en pantalla de bloqueo y globo rojo numérico en el icono.
    */
   private fun createNotificationChannels() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -151,7 +179,7 @@ class MainActivity : TauriActivity() {
   }
 
   /**
-   * Enciende brevemente la pantalla del móvil cuando entra una llamada o mensaje urgente.
+   * Enciende brevemente la pantalla cuando llega una llamada o mensaje urgente.
    */
   private fun wakeUpScreenIfNeeded() {
     try {
@@ -171,7 +199,7 @@ class MainActivity : TauriActivity() {
   }
 
   /**
-   * Aplica el número de mensajes pendientes en MIUI / HyperOS (Xiaomi).
+   * Inyecta el contador numérico nativo en Xiaomi MIUI / HyperOS.
    */
   private fun applyMiuiBadge(notification: Notification, count: Int) {
     try {
@@ -209,6 +237,58 @@ class MainActivity : TauriActivity() {
    * Puente JavaScript expuesto como `window.KovioNative`.
    */
   inner class NativeNotificationsBridge {
+    /**
+     * Devuelve el token de Firebase Cloud Messaging guardado localmente.
+     */
+    @JavascriptInterface
+    fun getFcmToken(): String {
+      return try {
+        getSharedPreferences("kovio_prefs", Context.MODE_PRIVATE)
+          .getString("fcm_token", "") ?: ""
+      } catch (_: Exception) {
+        ""
+      }
+    }
+
+    /**
+     * Cambia el audio de la llamada entre altavoz externo y auricular interno.
+     */
+    @JavascriptInterface
+    fun setSpeakerphone(enabled: Boolean) {
+      runOnUiThread {
+        try {
+          val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+          audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (enabled) {
+              val speakerDevice = audioManager.availableCommunicationDevices.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+              }
+              if (speakerDevice != null) {
+                audioManager.setCommunicationDevice(speakerDevice)
+              }
+            } else {
+              audioManager.clearCommunicationDevice()
+              val earpieceDevice = audioManager.availableCommunicationDevices.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+              }
+              if (earpieceDevice != null) {
+                audioManager.setCommunicationDevice(earpieceDevice)
+              }
+            }
+          }
+
+          @Suppress("DEPRECATION")
+          audioManager.isSpeakerphoneOn = enabled
+        } catch (_: Exception) {
+        }
+      }
+    }
+
+    /**
+     * Actualiza el globo rojo numérico en el icono de Kovio+ cuando cambia el conteo en React.
+     */
     @JavascriptInterface
     fun updateBadge(totalCount: Int) {
       val safeCount = totalCount.coerceAtLeast(0)
@@ -216,8 +296,7 @@ class MainActivity : TauriActivity() {
 
       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
       if (safeCount == 0) {
-        nm.cancel(BADGE_NOTIF_ID)
-        nm.cancel(CALL_NOTIF_ID)
+        nm.cancelAll()
         return
       }
 
@@ -245,8 +324,11 @@ class MainActivity : TauriActivity() {
         .setOnlyAlertOnce(true)
         .setSilent(true)
         .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
-        .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
         .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+        .setGroup(GROUP_KEY_MESSAGES)
+        .setGroupSummary(true)
         .setAutoCancel(true)
         .setContentIntent(pendingIntent)
         .build()
@@ -264,6 +346,9 @@ class MainActivity : TauriActivity() {
       }
     }
 
+    /**
+     * Muestra notificaciones desplegables estilo WhatsApp (MessagingStyle) y actualiza el globo rojo.
+     */
     @JavascriptInterface
     fun showNotification(title: String, body: String, isCall: Boolean, totalBadge: Int) {
       val safeCount = totalBadge.coerceAtLeast(1)
@@ -281,50 +366,92 @@ class MainActivity : TauriActivity() {
       }
       val pendingIntent = PendingIntent.getActivity(
         this@MainActivity,
-        if (isCall) 202 else 101,
+        if (isCall) 202 else (title.hashCode() and 0x7fffffff),
         openIntent,
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
       )
 
-      val channelId = if (isCall) CALL_CHANNEL_ID else MSG_CHANNEL_ID
-      val notifId = if (isCall) CALL_NOTIF_ID else BADGE_NOTIF_ID
-
-      val builder = NotificationCompat.Builder(this@MainActivity, channelId)
-        .setSmallIcon(R.mipmap.ic_launcher)
-        .setContentTitle(title)
-        .setContentText(body)
-        .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-        .setNumber(safeCount)
-        .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
-        .setPriority(NotificationCompat.PRIORITY_MAX)
-        .setDefaults(NotificationCompat.DEFAULT_ALL)
-        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-        .setCategory(if (isCall) NotificationCompat.CATEGORY_CALL else NotificationCompat.CATEGORY_MESSAGE)
-        .setAutoCancel(true)
-        .setContentIntent(pendingIntent)
+      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
       if (isCall) {
-        builder
+        val callBuilder = NotificationCompat.Builder(this@MainActivity, CALL_CHANNEL_ID)
+          .setSmallIcon(R.mipmap.ic_launcher)
+          .setContentTitle(title)
+          .setContentText(body)
+          .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+          .setNumber(safeCount)
+          .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
+          .setPriority(NotificationCompat.PRIORITY_MAX)
+          .setDefaults(NotificationCompat.DEFAULT_ALL)
+          .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+          .setCategory(NotificationCompat.CATEGORY_CALL)
           .setOngoing(true)
           .setFullScreenIntent(pendingIntent, true)
-      }
+          .setAutoCancel(true)
+          .setContentIntent(pendingIntent)
 
-      val notification = builder.build()
-      if (isCall) {
-        notification.flags = notification.flags or Notification.FLAG_INSISTENT
-      }
+        val callNotif = callBuilder.build()
+        callNotif.flags = callNotif.flags or Notification.FLAG_INSISTENT
+        applyMiuiBadge(callNotif, safeCount)
+        nm.notify(CALL_NOTIF_ID, callNotif)
 
-      applyMiuiBadge(notification, safeCount)
-
-      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-      nm.notify(notifId, notification)
-
-      if (isCall) {
         try {
           startActivity(openIntent)
         } catch (_: Exception) {
         }
+        return
       }
+
+      // 1. Notificación individual desplegable estilo WhatsApp (MessagingStyle)
+      val senderPerson = Person.Builder()
+        .setName(title)
+        .setImportant(true)
+        .build()
+
+      val messagingStyle = NotificationCompat.MessagingStyle(senderPerson)
+        .setConversationTitle(if (safeCount > 1) "Kovio+ ($safeCount mensajes)" else null)
+        .addMessage(body, System.currentTimeMillis(), senderPerson)
+
+      val chatNotifId = 9000 + (title.hashCode() and 0x0fff)
+
+      val msgNotif = NotificationCompat.Builder(this@MainActivity, MSG_CHANNEL_ID)
+        .setSmallIcon(R.mipmap.ic_launcher)
+        .setContentTitle(title)
+        .setContentText(body)
+        .setStyle(messagingStyle)
+        .setNumber(1)
+        .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
+        .setPriority(NotificationCompat.PRIORITY_MAX)
+        .setDefaults(NotificationCompat.DEFAULT_ALL)
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+        .setGroup(GROUP_KEY_MESSAGES)
+        .addAction(android.R.drawable.ic_menu_send, "RESPONDER", pendingIntent)
+        .setAutoCancel(true)
+        .setContentIntent(pendingIntent)
+        .build()
+
+      applyMiuiBadge(msgNotif, 1)
+      nm.notify(chatNotifId, msgNotif)
+
+      // 2. Resumen del grupo para que MIUI/HyperOS/Android muestre el globo rojo con el total exacto
+      val summaryNotif = NotificationCompat.Builder(this@MainActivity, MSG_CHANNEL_ID)
+        .setSmallIcon(R.mipmap.ic_launcher)
+        .setContentTitle("Kovio+ Messenger")
+        .setContentText("Tienes $safeCount mensaje(s) sin leer")
+        .setNumber(safeCount)
+        .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+        .setGroup(GROUP_KEY_MESSAGES)
+        .setGroupSummary(true)
+        .setAutoCancel(true)
+        .setContentIntent(pendingIntent)
+        .build()
+
+      applyMiuiBadge(summaryNotif, safeCount)
+      nm.notify(BADGE_NOTIF_ID, summaryNotif)
     }
   }
 

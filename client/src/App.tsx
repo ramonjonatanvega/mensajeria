@@ -1,5 +1,5 @@
 ﻿// ============================================================================
-// BLOQUE 1 DE 6: Importaciones, puente KovioNative (con getFcmToken) y sonidos
+// PARTE 1 DE 2: App.tsx - Importaciones, puente nativo (Tauri/Android/iOS) y lógica
 // ============================================================================
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { io, Socket } from 'socket.io-client';
@@ -22,6 +22,7 @@ import { getOrCreateE2EEKeys, encryptMessageE2EE, decryptMessageE2EE } from './u
 import { COUNTRY_DIAL_CODES } from './utils/countryCodes';
 import { User, Lock, Eye, EyeOff, Smartphone } from 'lucide-react';
 
+// Puente nativo para comunicarse con Android (Kotlin) / iOS (Swift) en Tauri
 declare global {
   interface Window {
     KovioNative?: {
@@ -29,6 +30,7 @@ declare global {
       cancelCallNotification?: () => void;
       showNotification: (title: string, body: string, isCall: boolean, totalBadge: number) => void;
       getFcmToken?: () => string;
+      setSpeakerphone?: (enabled: boolean) => void; // Control nativo de altavoz en llamadas
     };
   }
 }
@@ -36,6 +38,7 @@ declare global {
 const APP_VERSION = '0.1.9';
 const RAILWAY_URL = atob('aHR0cHM6Ly9tZW5zYWplcmlhLXByb2R1Y3Rpb24tZGE3ODM5MDYudXAucmFpbHdheS5hcHA=');
 
+// Sincroniza el globo de notificaciones (badge) en el icono de la app (Android / iOS / Escritorio)
 function syncAppIconBadge(totalCount: number) {
   const safeTotal = Math.max(0, totalCount);
   try {
@@ -43,7 +46,7 @@ function syncAppIconBadge(totalCount: number) {
       window.KovioNative.updateBadge(safeTotal);
     }
   } catch {
-    // Ignorar fuera de Android WebView
+    // Ignorar fuera de móvil nativo
   }
   try {
     const nav = navigator as Navigator & {
@@ -60,6 +63,7 @@ function syncAppIconBadge(totalCount: number) {
   }
 }
 
+// Dispara notificación del sistema operativo (móvil o PC) para mensajes o llamadas entrantes
 function triggerSystemNotification(title: string, body: string, isCall: boolean, totalBadge: number) {
   const safeTotal = Math.max(1, totalBadge);
   try {
@@ -68,7 +72,7 @@ function triggerSystemNotification(title: string, body: string, isCall: boolean,
       return;
     }
   } catch {
-    // Continuar con Web Notification en escritorio/navegador
+    // Continuar con Web Notification en escritorio
   }
   try {
     if ('Notification' in window) {
@@ -88,6 +92,7 @@ function triggerSystemNotification(title: string, body: string, isCall: boolean,
   }
 }
 
+// Sonido sintetizado de respaldo para el clásico zumbido MSN
 function playSynthMsnNudge() {
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const ctx = new AudioCtx();
@@ -112,6 +117,7 @@ function playSynthMsnNudge() {
   });
 }
 
+// Reproductor de efectos de sonido de Kovio+ (zumbido, mensaje, conexión, guiño, tono de llamada)
 function playMsnSound(type: 'nudge' | 'message' | 'login' | 'wink' | 'call') {
   const soundFiles: Partial<Record<typeof type, string>> = {
     nudge: '/sounds/nudge.mp3',
@@ -143,6 +149,7 @@ function playMsnSound(type: 'nudge' | 'message' | 'login' | 'wink' | 'call') {
 }
 
 export default function App() {
+  // Estados principales de sesión, contactos, grupos, historias y canales
   const [socket, setSocket] = useState<Socket | null>(null);
   const [currentUser, setCurrentUser] = useState<Omit<UserSession, 'id'> | null>(null);
   const [users, setUsers] = useState<UserSession[]>([]);
@@ -154,9 +161,11 @@ export default function App() {
   const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({});
   const [inputText, setInputText] = useState('');
 
+  // Contadores de mensajes sin leer y llamadas perdidas
   const [unreadByChat, setUnreadByChat] = useState<Record<string, number>>({});
   const [unseenMissedCalls, setUnseenMissedCalls] = useState<number>(0);
 
+  // Privacidad de historias estilo WhatsApp
   const [storyPrivacy, setStoryPrivacy] = useState<StoryPrivacySettings>({
     mode: 'contacts',
     excludedEmails: [],
@@ -164,11 +173,13 @@ export default function App() {
     closeFriendsEmails: []
   });
 
+  // Estados de interacción MSN (zumbidos, guiños y mini-juegos)
   const [isNudging, setIsNudging] = useState(false);
   const [activeWink, setActiveWink] = useState<{ emoji: string; name: string; sender: string } | null>(null);
   const [gameInvite, setGameInvite] = useState<{ fromId: string; senderName: string; gameType: 'tictactoe' | 'checkers' } | null>(null);
   const [activeGame, setActiveGame] = useState<{ opponentId: string; gameType: 'tictactoe' | 'checkers'; myTurn: boolean } | null>(null);
 
+  // Estados de llamadas 1 a 1 y llamadas grupales
   const [incomingCall, setIncomingCall] = useState<{
     fromId: string;
     fromEmail?: string;
@@ -209,6 +220,7 @@ export default function App() {
   const [toastUser, setToastUser] = useState<UserSession | null>(null);
   const [androidUpdate, setAndroidUpdate] = useState<{ version: string; url: string } | null>(null);
 
+  // Estados del formulario de Login / Registro / Recuperación de contraseña
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [dialCode, setDialCode] = useState('+34');
@@ -224,6 +236,7 @@ export default function App() {
   const [loginError, setLoginError] = useState<string | null>(null);
   const [status, setStatus] = useState<UserSession['status']>('online');
 
+  // Referencias mutables para evitar cierres obsoletos (stale closures) dentro de listeners de Socket.IO
   const e2eeKeysRef = useRef<{ privateKey: CryptoKey; publicKeyJwk: string } | null>(null);
   const peerKeysRef = useRef<Record<string, string>>({});
   const usersRef = useRef<UserSession[]>([]);
@@ -232,18 +245,11 @@ export default function App() {
   const activeTargetIdRef = useRef<string | undefined>(undefined);
   const totalBadgeRef = useRef<number>(0);
 
-  useEffect(() => {
-    incomingCallRef.current = incomingCall;
-  }, [incomingCall]);
+  useEffect(() => { incomingCallRef.current = incomingCall; }, [incomingCall]);
+  useEffect(() => { activeCallRef.current = activeCall; }, [activeCall]);
+  useEffect(() => { activeTargetIdRef.current = selectedGroup ? selectedGroup.id : selectedContact?.id; }, [selectedGroup, selectedContact]);
 
-  useEffect(() => {
-    activeCallRef.current = activeCall;
-  }, [activeCall]);
-
-  useEffect(() => {
-    activeTargetIdRef.current = selectedGroup ? selectedGroup.id : selectedContact?.id;
-  }, [selectedGroup, selectedContact]);
-
+  // Cálculo del total de notificaciones pendientes
   const totalUnreadMessages = useMemo(
     () => Object.values(unreadByChat).reduce((acc, n) => acc + n, 0),
     [unreadByChat]
@@ -255,6 +261,7 @@ export default function App() {
     syncAppIconBadge(totalBadgeCount);
   }, [totalBadgeCount]);
 
+  // Timbre y vibración mientras entra una llamada 1 a 1 o grupal
   useEffect(() => {
     if (!incomingCall && !incomingGroupCall) {
       try {
@@ -280,6 +287,7 @@ export default function App() {
     };
   }, [incomingCall, incomingGroupCall]);
 
+  // Carga historial local de llamadas, no leídos y privacidad de historias al iniciar sesión
   useEffect(() => {
     if (!currentUser?.email) {
       setCallHistory([]);
@@ -307,9 +315,7 @@ export default function App() {
       setCallHistory([]);
     }
   }, [currentUser?.email, socket]);
-// ============================================================================
-// BLOQUE 2 DE 6: Gestión de no leídos, conexión Socket.IO y registro Push FCM
-// ============================================================================
+
   const incrementUnreadChat = (chatKey: string) => {
     if (!chatKey) return;
     setUnreadByChat((prev) => {
@@ -383,6 +389,7 @@ export default function App() {
     }
   };
 
+  // Comprobación automática de actualizaciones para Android (APK) y Escritorio (.exe / Tauri)
   useEffect(() => {
     const verificarActualizacion = async () => {
       const esAndroid = /Android/i.test(navigator.userAgent);
@@ -425,7 +432,9 @@ export default function App() {
 
     verificarActualizacion();
   }, []);
-
+// ============================================================================
+// PARTE 2 DE 3: App.tsx - Conexión Socket.IO y listeners en tiempo real
+// ============================================================================
   useEffect(() => {
     const serverUrl = import.meta.env.VITE_SERVER_URL || RAILWAY_URL;
     const newSocket = io(serverUrl, {
@@ -437,6 +446,7 @@ export default function App() {
     });
     setSocket(newSocket);
 
+    // Autentica automáticamente usando el token guardado en localStorage
     const authenticateFromStorage = (isReconnect = false) => {
       const saved = localStorage.getItem('kovio_session_data');
       localStorage.removeItem('msn_remembered_user');
@@ -476,6 +486,7 @@ export default function App() {
       }
     });
 
+    // Reconecta el socket cuando el usuario vuelve a abrir la app desde segundo plano
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         if (!newSocket.connected) {
@@ -521,15 +532,14 @@ export default function App() {
         newSocket.emit('user:update', { publicKey: e2eeKeysRef.current.publicKeyJwk });
       }
 
-      // Envía el token Firebase Push (FCM) del móvil Android al servidor para recibir
-      // notificaciones en pantalla de bloqueo incluso cuando la app esté cerrada.
+      // Registra el token Push (FCM) de Android/iOS para notificaciones con la app cerrada
       try {
         const fcmToken = window.KovioNative?.getFcmToken?.() || '';
         if (fcmToken) {
           newSocket.emit('push:register_token', { token: fcmToken });
         }
       } catch {
-        // Ignorar fuera de Android
+        // Ignorar en escritorio
       }
 
       if (user.isReconnect) {
@@ -552,6 +562,7 @@ export default function App() {
       setLoginError(msg);
     });
 
+    // Actualiza la lista de contactos conectados y migra chats si cambió su socket.id
     newSocket.on('users:update', (u: UserSession[]) => {
       const prevUsers = usersRef.current;
       usersRef.current = u;
@@ -610,6 +621,7 @@ export default function App() {
         return currCall;
       });
 
+      // Solo pedimos historial si realmente cambió el ID del contacto activo (evita bucles de red)
       setSelectedContact((curr) => {
         if (!curr) return null;
         const updated = u.find((item) => item.email === curr.email || item.id === curr.id);
@@ -621,22 +633,18 @@ export default function App() {
               delete migrated[curr.id];
               return migrated;
             });
+            newSocket.emit('chat:history', { contactId: updated.id, contactEmail: updated.email });
           }
-          newSocket.emit('chat:history', { contactId: updated.id, contactEmail: updated.email });
           return updated;
         }
         return curr;
       });
     });
-// ============================================================================
-// BLOQUE 3 DE 6: Historias, canales, historial de chat, mensajes y llamadas
-// ============================================================================
+
     newSocket.on('stories:update', (list: MsnStory[]) => setStories(list));
 
     newSocket.on('story:privacy_state', (serverRule: StoryPrivacySettings | null) => {
-      if (serverRule) {
-        setStoryPrivacy(serverRule);
-      }
+      if (serverRule) setStoryPrivacy(serverRule);
     });
 
     newSocket.on('channels:update', (list: KovioChannel[]) => setChannels(list));
@@ -648,6 +656,7 @@ export default function App() {
       setTimeout(() => setToastUser(null), 4000);
     });
 
+    // Descifra y sincroniza el historial de conversación con el contacto
     newSocket.on('chat:history', async (data: { contactId: string; messages: ChatMessage[] }) => {
       const peerPub = peerKeysRef.current[data.contactId];
       const privKey = e2eeKeysRef.current?.privateKey || null;
@@ -882,15 +891,13 @@ export default function App() {
       }));
     });
 
+    // Invitación a mini-juego sin efectos secundarios dentro de setUsers
     newSocket.on('game:invite', (d: { fromId: string; fromEmail?: string; senderName: string; gameType: 'tictactoe' | 'checkers' }) => {
       if (isContactBlocked(d.fromId, d.fromEmail)) return;
       playMsnSound('wink');
       setGameInvite(d);
-      setUsers((currUsers) => {
-        const inviter = currUsers.find((u) => u.id === d.fromId || (d.fromEmail && u.email === d.fromEmail));
-        if (inviter) handleSelectContact(inviter, newSocket);
-        return currUsers;
-      });
+      const inviter = usersRef.current.find((u) => u.id === d.fromId || (d.fromEmail && u.email === d.fromEmail));
+      if (inviter) handleSelectContact(inviter, newSocket);
     });
 
     newSocket.on('game:start', (d: { opponentId: string; gameType: 'tictactoe' | 'checkers'; myTurn: boolean }) => {
@@ -950,9 +957,7 @@ export default function App() {
         return matchesActive ? null : curr;
       });
     });
-// ============================================================================
-// BLOQUE 4 DE 6: Llamadas grupales, salas, login, envío y edición de mensajes
-// ============================================================================
+
     newSocket.on('group_call:invite', (d: { callId: string; roomName: string; hostId: string; hostName: string; hostAvatar: string; withVideo: boolean; memberNames: string[] }) => {
       if (isContactBlocked(d.hostId)) return;
       playMsnSound('call');
@@ -988,7 +993,9 @@ export default function App() {
       newSocket.disconnect();
     };
   }, []);
-
+// ============================================================================
+// PARTE 3 DE 3: App.tsx - Acciones de usuario, Login/Recuperación limpio y ChatPanel
+// ============================================================================
   const handleSelectContact = (contact: UserSession | null, activeSock: Socket | null = socket) => {
     setSelectedContact(contact);
     if (contact) {
@@ -1000,6 +1007,7 @@ export default function App() {
     }
   };
 
+  // Detecta si el usuario escribió un número de teléfono en lugar de un correo
   const isPhoneInput = /^\+?\d[\d\s-]{2,18}$/.test(email.trim());
 
   const getFullPhoneOrEmail = () => {
@@ -1009,6 +1017,7 @@ export default function App() {
     return digits.startsWith('+') ? digits : `${dialCode}${digits}`;
   };
 
+  // Envía el código de verificación de 6 dígitos por correo (Gmail) o SMS (Twilio)
   const handleSendVerificationCode = async () => {
     if (!email.trim()) {
       setLoginError('Escribe primero tu correo electrónico o teléfono.');
@@ -1046,6 +1055,7 @@ export default function App() {
     }
   };
 
+  // Maneja el envío del formulario: Iniciar sesión, Registrarse o Restablecer contraseña
   const handleLogin = (e: React.FormEvent) => {
     e.preventDefault();
     if (!socket) return;
@@ -1108,6 +1118,7 @@ export default function App() {
     });
   };
 
+  // Envío de mensajes cifrados E2EE (texto, notas de voz, fotos, vídeos, dibujos y archivos)
   const handleSendMessage = async (payload: { text?: string; mediaUrl?: string; mediaType?: 'image' | 'drawing' | 'audio' | 'video' | 'file'; fileName?: string; color?: string }) => {
     const targetId = selectedGroup ? selectedGroup.id : selectedContact?.id;
     if (!targetId || !socket || !currentUser) return;
@@ -1232,9 +1243,46 @@ export default function App() {
       [selectedContact.id]: [...(p[selectedContact.id] || []), { fromId: 'me', senderName: currentUser.username, text: `${winkEmoji} Enviaste un guiño: ${winkName}`, timestamp: '', isSystem: true }]
     }));
   };
-// ============================================================================
-// BLOQUE 5A DE 6: Pantalla de login (fondo, cabecera y campos de usuario/código)
-// ============================================================================
+
+  // Modal único de nueva versión APK disponible (reutilizado sin duplicar código)
+  const renderAndroidUpdateModal = () => {
+    if (!androidUpdate) return null;
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
+        <div className="w-full max-w-xs bg-white/95 border-2 border-white rounded-3xl p-5 shadow-2xl text-center space-y-3">
+          <div className="w-12 h-12 mx-auto rounded-full bg-sky-100 flex items-center justify-center text-2xl">
+            🚀
+          </div>
+          <h3 className="text-base font-black text-slate-800">
+            ¡Nueva versión {androidUpdate.version}!
+          </h3>
+          <p className="text-xs text-slate-600">
+            Hay mejoras disponibles para Kovio+. Descarga el nuevo APK para actualizar al instante.
+          </p>
+          <div className="flex gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setAndroidUpdate(null)}
+              className="flex-1 py-2 rounded-full text-xs font-bold text-slate-500 bg-slate-100 hover:bg-slate-200 cursor-pointer"
+            >
+              Más tarde
+            </button>
+            <button
+              type="button"
+              onClick={() => openUrl(androidUpdate.url)}
+              className="flex-1 py-2 rounded-full text-xs font-bold text-white bg-gradient-to-r from-[#0284c7] to-[#22c55e] shadow-md cursor-pointer"
+            >
+              Actualizar ahora
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  // ==========================================================================
+  // VISTA 1: Pantalla de Login, Registro y Recuperación de contraseña
+  // ==========================================================================
   if (!currentUser) {
     const isConnected = status !== 'offline';
     return (
@@ -1392,9 +1440,7 @@ export default function App() {
                     />
                   </div>
                 )}
-// ============================================================================
-// BLOQUE 5B DE 6: Pantalla de login (contraseña, estado, botones y aviso APK)
-// ============================================================================
+
                 <div className="relative flex items-center bg-white border border-[#bae6fd] rounded-xl shadow-[inset_0_1px_2px_rgba(2,132,199,0.06)] focus-within:border-[#38bdf8] px-3.5 py-1.5">
                   <Lock className="w-4 h-4 text-[#7dd3fc] mr-2.5 shrink-0" />
                   <div className="flex-1 flex flex-col">
@@ -1561,43 +1607,14 @@ export default function App() {
           )}
         </form>
 
-        {androidUpdate && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
-            <div className="w-full max-w-xs bg-white/95 border-2 border-white rounded-3xl p-5 shadow-2xl text-center space-y-3">
-              <div className="w-12 h-12 mx-auto rounded-full bg-sky-100 flex items-center justify-center text-2xl">
-                🚀
-              </div>
-              <h3 className="text-base font-black text-slate-800">
-                ¡Nueva versión {androidUpdate.version}!
-              </h3>
-              <p className="text-xs text-slate-600">
-                Hay mejoras disponibles para Kovio+. Descarga el nuevo APK para actualizar al instante.
-              </p>
-              <div className="flex gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setAndroidUpdate(null)}
-                  className="flex-1 py-2 rounded-full text-xs font-bold text-slate-500 bg-slate-100 hover:bg-slate-200 cursor-pointer"
-                >
-                  Más tarde
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openUrl(androidUpdate.url)}
-                  className="flex-1 py-2 rounded-full text-xs font-bold text-white bg-gradient-to-r from-[#0284c7] to-[#22c55e] shadow-md cursor-pointer"
-                >
-                  Actualizar ahora
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+        {renderAndroidUpdateModal()}
       </div>
     );
   }
-// ============================================================================
-// BLOQUE 6 DE 6: Vista principal del chat, llamadas, canales e historias
-// ============================================================================
+
+  // ==========================================================================
+  // VISTA 2: Panel principal de Kovio+ (Chats, Grupos, Historias, Canales, Llamadas)
+  // ==========================================================================
   const visibleUsers = users.filter((u) => u.email !== currentUser.email && u.id !== socket?.id);
 
   return (
@@ -1886,37 +1903,7 @@ export default function App() {
         toastUser={toastUser}
       />
 
-      {androidUpdate && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
-          <div className="w-full max-w-xs bg-white/95 border-2 border-white rounded-3xl p-5 shadow-2xl text-center space-y-3">
-            <div className="w-12 h-12 mx-auto rounded-full bg-sky-100 flex items-center justify-center text-2xl">
-              🚀
-            </div>
-            <h3 className="text-base font-black text-slate-800">
-              ¡Nueva versión {androidUpdate.version}!
-            </h3>
-            <p className="text-xs text-slate-600">
-              Hay mejoras disponibles para Kovio+. Descarga el nuevo APK para actualizar al instante.
-            </p>
-            <div className="flex gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setAndroidUpdate(null)}
-                className="flex-1 py-2 rounded-full text-xs font-bold text-slate-500 bg-slate-100 hover:bg-slate-200 cursor-pointer"
-              >
-                Más tarde
-              </button>
-              <button
-                type="button"
-                onClick={() => openUrl(androidUpdate.url)}
-                className="flex-1 py-2 rounded-full text-xs font-bold text-white bg-gradient-to-r from-[#0284c7] to-[#22c55e] shadow-md cursor-pointer"
-              >
-                Actualizar ahora
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {renderAndroidUpdateModal()}
     </div>
   );
 }
