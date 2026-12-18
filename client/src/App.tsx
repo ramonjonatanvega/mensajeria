@@ -35,7 +35,7 @@ declare global {
   }
 }
 
-const APP_VERSION = '0.1.9';
+const APP_VERSION = '0.1.10';
 const RAILWAY_URL = atob('aHR0cHM6Ly9tZW5zYWplcmlhLXByb2R1Y3Rpb24tZGE3ODM5MDYudXAucmFpbHdheS5hcHA=');
 
 // Sincroniza el globo de notificaciones (badge) en el icono de la app (Android / iOS / Escritorio)

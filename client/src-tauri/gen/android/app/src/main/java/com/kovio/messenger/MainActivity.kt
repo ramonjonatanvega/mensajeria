@@ -24,7 +24,6 @@ import android.webkit.WebChromeClient
 import android.webkit.WebView
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
-import androidx.core.app.Person
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 
@@ -347,7 +346,7 @@ class MainActivity : TauriActivity() {
     }
 
     /**
-     * Muestra notificaciones desplegables estilo WhatsApp (MessagingStyle) y actualiza el globo rojo.
+     * Muestra notificaciones desplegables estilo WhatsApp en pantalla de bloqueo y actualiza el globo rojo.
      */
     @JavascriptInterface
     fun showNotification(title: String, body: String, isCall: Boolean, totalBadge: Int) {
@@ -402,23 +401,14 @@ class MainActivity : TauriActivity() {
         return
       }
 
-      // 1. Notificación individual desplegable estilo WhatsApp (MessagingStyle)
-      val senderPerson = Person.Builder()
-        .setName(title)
-        .setImportant(true)
-        .build()
-
-      val messagingStyle = NotificationCompat.MessagingStyle(senderPerson)
-        .setConversationTitle(if (safeCount > 1) "Kovio+ ($safeCount mensajes)" else null)
-        .addMessage(body, System.currentTimeMillis(), senderPerson)
-
+      // 1. Notificación individual desplegable en pantalla de bloqueo
       val chatNotifId = 9000 + (title.hashCode() and 0x0fff)
 
       val msgNotif = NotificationCompat.Builder(this@MainActivity, MSG_CHANNEL_ID)
         .setSmallIcon(R.mipmap.ic_launcher)
         .setContentTitle(title)
         .setContentText(body)
-        .setStyle(messagingStyle)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(body).setBigContentTitle(title))
         .setNumber(1)
         .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
         .setPriority(NotificationCompat.PRIORITY_MAX)
@@ -439,6 +429,11 @@ class MainActivity : TauriActivity() {
         .setSmallIcon(R.mipmap.ic_launcher)
         .setContentTitle("Kovio+ Messenger")
         .setContentText("Tienes $safeCount mensaje(s) sin leer")
+        .setStyle(
+          NotificationCompat.InboxStyle()
+            .addLine("$title: $body")
+            .setBigContentTitle("Kovio+ ($safeCount mensajes)")
+        )
         .setNumber(safeCount)
         .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
         .setPriority(NotificationCompat.PRIORITY_HIGH)

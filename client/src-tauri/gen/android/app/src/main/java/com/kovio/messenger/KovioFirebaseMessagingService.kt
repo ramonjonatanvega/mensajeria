@@ -13,7 +13,6 @@ import android.media.RingtoneManager
 import android.os.Build
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
-import androidx.core.app.Person
 import androidx.core.content.ContextCompat
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
@@ -21,7 +20,7 @@ import com.google.firebase.messaging.RemoteMessage
 /**
  * Servicio nativo de Firebase Cloud Messaging.
  * Despierta la pantalla de bloqueo aunque la app esté cerrada, despliega las
- * notificaciones estilo WhatsApp y actualiza el globo rojo numérico en el icono.
+ * notificaciones en pantalla de bloqueo y actualiza el globo rojo numérico en el icono.
  */
 class KovioFirebaseMessagingService : FirebaseMessagingService() {
 
@@ -46,7 +45,6 @@ class KovioFirebaseMessagingService : FirebaseMessagingService() {
     val body = data["body"] ?: message.notification?.body ?: "Tienes un mensaje nuevo"
     val isCall = data["isCall"] == "true"
 
-    // Lleva el conteo acumulado local por si llegan varios mensajes seguidos con la app cerrada
     val prefs = getSharedPreferences("kovio_prefs", Context.MODE_PRIVATE)
     val serverCount = data["unreadCount"]?.toIntOrNull()
     val nextCount = if (serverCount != null && serverCount > 0) {
@@ -62,7 +60,6 @@ class KovioFirebaseMessagingService : FirebaseMessagingService() {
     showLockscreenNotification(title, body, isCall, nextCount)
   }
 
-  // Crea los canales de alta prioridad (IMPORTANCE_HIGH) para despliegue en pantalla de bloqueo
   private fun ensureChannelsExist() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -110,7 +107,6 @@ class KovioFirebaseMessagingService : FirebaseMessagingService() {
     }
   }
 
-  // Enciende brevemente la pantalla de bloqueo al llegar un mensaje o llamada
   private fun wakeUpScreen() {
     try {
       val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -128,7 +124,6 @@ class KovioFirebaseMessagingService : FirebaseMessagingService() {
     }
   }
 
-  // Envía broadcasts de conteo numérico a lanzadores Xiaomi MIUI / HyperOS / Samsung
   private fun applyLauncherBadge(count: Int) {
     val safeCount = count.coerceAtLeast(0)
     try {
@@ -148,7 +143,6 @@ class KovioFirebaseMessagingService : FirebaseMessagingService() {
     }
   }
 
-  // Inyecta el contador numérico nativo en Xiaomi MIUI / HyperOS
   private fun injectMiuiBadgeCount(notification: Notification, count: Int) {
     try {
       val field = notification.javaClass.getDeclaredField("extraNotification")
@@ -159,7 +153,6 @@ class KovioFirebaseMessagingService : FirebaseMessagingService() {
     }
   }
 
-  // Publica la notificación desplegable estilo WhatsApp en pantalla de bloqueo y actualiza el globo rojo
   private fun showLockscreenNotification(title: String, body: String, isCall: Boolean, count: Int) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
       ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -208,23 +201,13 @@ class KovioFirebaseMessagingService : FirebaseMessagingService() {
       return
     }
 
-    // 1. Notificación individual desplegable estilo WhatsApp (MessagingStyle)
-    val senderPerson = Person.Builder()
-      .setName(title)
-      .setImportant(true)
-      .build()
-
-    val messagingStyle = NotificationCompat.MessagingStyle(senderPerson)
-      .setConversationTitle(if (count > 1) "Kovio+ ($count mensajes)" else null)
-      .addMessage(body, System.currentTimeMillis(), senderPerson)
-
     val chatNotifId = 9000 + (title.hashCode() and 0x0fff)
 
     val msgNotif = NotificationCompat.Builder(this, MainActivity.MSG_CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle(title)
       .setContentText(body)
-      .setStyle(messagingStyle)
+      .setStyle(NotificationCompat.BigTextStyle().bigText(body).setBigContentTitle(title))
       .setNumber(1)
       .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
       .setPriority(NotificationCompat.PRIORITY_MAX)
@@ -240,11 +223,15 @@ class KovioFirebaseMessagingService : FirebaseMessagingService() {
     injectMiuiBadgeCount(msgNotif, 1)
     nm.notify(chatNotifId, msgNotif)
 
-    // 2. Notificación resumen de grupo: hace que MIUI/HyperOS/Android dibuje el globo rojo con el total exacto
     val summaryNotif = NotificationCompat.Builder(this, MainActivity.MSG_CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle("Kovio+ Messenger")
       .setContentText("Tienes $count mensaje(s) sin leer")
+      .setStyle(
+        NotificationCompat.InboxStyle()
+          .addLine("$title: $body")
+          .setBigContentTitle("Kovio+ ($count mensajes)")
+      )
       .setNumber(count)
       .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
       .setPriority(NotificationCompat.PRIORITY_HIGH)
